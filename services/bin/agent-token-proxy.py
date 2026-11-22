@@ -542,16 +542,33 @@ def scan_usage(text, found):
             found[key] = n
 
 
-def requested_limit(body):
-    """The output limit the client asked for, or None if it set none."""
+def limit_details(body):
+    """(output limit, reasoning) of the request as forwarded to vLLM.
+
+    reasoning is "off", an effort level, "on", or "default" (none given: the
+    model reasons briefly). Read after rewrite_request, so it reflects what
+    the model actually ran with."""
     try:
         payload = json.loads(body)
     except Exception:
-        return None
+        return None, "?"
+    limit = None
     for key in ("max_completion_tokens", "max_tokens", "max_output_tokens"):
         if isinstance(payload.get(key), int):
-            return payload[key]
-    return None
+            limit = payload[key]
+            break
+    kw = payload.get("chat_template_kwargs")
+    kw = kw if isinstance(kw, dict) else {}
+    thinking = payload.get("thinking")
+    if kw.get("enable_thinking") is False or (
+            isinstance(thinking, dict) and thinking.get("type") == "disabled"):
+        return limit, "off"
+    for holder, key in ((kw, "reasoning_effort"), (payload, "reasoning_effort"),
+                        (payload.get("reasoning"), "effort"),
+                        (payload.get("output_config"), "effort")):
+        if isinstance(holder, dict) and isinstance(holder.get(key), str):
+            return limit, holder[key]
+    return limit, "on" if kw.get("enable_thinking") is True else "default"
 
 
 def totals(found):
@@ -1682,8 +1699,9 @@ async def proxy(request: web.Request):
         record_later(netid, agent, model, p, c, upstream.status, streamed,
                      ttft=ttft, duration=time.monotonic() - t0)
         if hit_limit:
+            limit, reasoning = limit_details(body)
             log(f"output limit reached {path} {netid}/{agent} model={model} "
-                f"limit={requested_limit(body)} prompt={p} completion={c}")
+                f"limit={limit} reasoning={reasoning} prompt={p} completion={c}")
         if unattrib:
             note_unattributed(unattrib[0], unattrib[1], path, model, unattrib[2], p, c)
     return out
