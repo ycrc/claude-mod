@@ -140,6 +140,21 @@ UNATTRIBUTED_LOG = os.environ.get(
 UNATTRIBUTED_FLUSH = float(os.environ.get("PROXY_UNATTRIBUTED_FLUSH", "300"))
 UNATTRIBUTED_MAX_KEYS = 2000   # bound memory if something sprays many agents/addresses
 
+# Per-request timing log: one JSON line per /v1/ POST, metadata only (never
+# prompts, outputs or keys), so slowdowns can be traced to the users who saw
+# them. Daily files requests-YYYY-MM-DD.jsonl (UTC) in REQUEST_LOG_DIR, written
+# every REQUEST_LOG_FLUSH seconds; files older than REQUEST_LOG_DAYS are
+# deleted. Fields: t (finish, UTC), n netid, a agent, m model, p path, s HTTP
+# status, in/out tokens, wait (s in the gateway's per-user queue and checks),
+# ttft (s from leaving the gateway to the first byte), dur (s from leaving the
+# gateway to the end), cut (reply hit its output limit), abort (client hung
+# up). Set the directory empty to disable.
+REQUEST_LOG_DIR = os.environ.get(
+    "PROXY_REQUEST_LOG_DIR", "/apps/services/coding-agents/state/requests")
+REQUEST_LOG_FLUSH = float(os.environ.get("PROXY_REQUEST_LOG_FLUSH", "30"))
+REQUEST_LOG_DAYS = int(os.environ.get("PROXY_REQUEST_LOG_DAYS", "90"))
+REQUEST_LOG_MAX = 200000   # bound memory if the disk is unwritable for a while
+
 # Per-user concurrency limit. With one shared engine, a single user with many
 # parallel requests (subagent fan-out, batch scripts) slows everyone: in the
 # 2026-10 evaluation one user holding 32 requests slowed others' sessions
@@ -471,6 +486,78 @@ def flush_unattributed():
                 }, separators=(",", ":")) + "\n")
     except Exception as exc:
         log(f"WARNING: could not write unattributed log ({exc})")
+
+
+_request_log = []
+_request_log_pruned = None
+
+
+def note_request(netid, agent, model, path, status, prompt, completion, wait,
+                 ttft, duration, cut, aborted):
+    if not REQUEST_LOG_DIR or len(_request_log) >= REQUEST_LOG_MAX:
+        return
+    rec = {"t": time.time(), "n": netid, "a": agent, "m": model or "unknown",
+           "p": path, "s": status, "in": prompt, "out": completion,
+           "wait": round(wait, 3)}
+    if ttft is not None:
+        rec["ttft"] = round(ttft, 3)
+    if duration is not None:
+        rec["dur"] = round(duration, 3)
+    if cut:
+        rec["cut"] = 1
+    if aborted:
+        rec["abort"] = 1
+    _request_log.append(rec)
+
+
+def note_busy(request, netid, agent):
+    """A request turned away by the per-user limit (429): no model, no tokens."""
+    try:
+        note_request(netid, agent, None, request.rel_url.path, 429, 0, 0,
+                     time.monotonic() - request.get("arrived", time.monotonic()),
+                     None, None, False, False)
+    except Exception:
+        pass
+
+
+def flush_requests():
+    """Append buffered request records to their day's file; prune old files."""
+    global _request_log, _request_log_pruned
+    if not REQUEST_LOG_DIR:
+        return
+    batch, _request_log = _request_log, []
+    try:
+        os.makedirs(REQUEST_LOG_DIR, mode=0o750, exist_ok=True)
+        by_day = collections.defaultdict(list)
+        for rec in batch:
+            ts = datetime.fromtimestamp(rec["t"], timezone.utc)
+            rec["t"] = ts.isoformat(timespec="milliseconds")
+            by_day[ts.strftime("%Y-%m-%d")].append(rec)
+        for day, recs in by_day.items():
+            path = os.path.join(REQUEST_LOG_DIR, f"requests-{day}.jsonl")
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+            with os.fdopen(fd, "a") as fh:
+                fh.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs))
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if REQUEST_LOG_DAYS > 0 and _request_log_pruned != today:
+            _request_log_pruned = today
+            cutoff = (datetime.now(timezone.utc).timestamp() - REQUEST_LOG_DAYS * 86400)
+            for name in os.listdir(REQUEST_LOG_DIR):
+                if name.startswith("requests-") and name.endswith(".jsonl"):
+                    try:
+                        day = datetime.strptime(name[9:19], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        continue
+                    if day.timestamp() < cutoff:
+                        os.remove(os.path.join(REQUEST_LOG_DIR, name))
+    except Exception as exc:
+        log(f"WARNING: could not write request log ({exc})")
+
+
+async def request_log_flusher():
+    while True:
+        await asyncio.sleep(REQUEST_LOG_FLUSH)
+        flush_requests()
 
 
 async def unattributed_flusher():
@@ -1467,6 +1554,7 @@ def identity_response(path, message=None):
 
 
 async def handle(request: web.Request):
+    request["arrived"] = time.monotonic()   # gateway wait = proxy start - this
     try:
         reason = await identity_refusal(request)
     except Exception:
@@ -1518,6 +1606,7 @@ async def handle(request: web.Request):
         try:
             await _embed_slots.acquire(key)
         except UserBusy as exc:
+            note_busy(request, netid, agent)
             return busy_response(request.rel_url.path, str(exc), _embed_slots)
         try:
             return await proxy(request)
@@ -1527,11 +1616,13 @@ async def handle(request: web.Request):
         try:
             await _api_slots.acquire(api_key)
         except UserBusy as exc:
+            note_busy(request, netid, agent)
             return busy_response(request.rel_url.path, str(exc), _api_slots)
     try:
         try:
             await _user_slots.acquire(key)
         except UserBusy as exc:
+            note_busy(request, netid, agent)
             return busy_response(request.rel_url.path, str(exc))
         try:
             return await proxy(request)
@@ -1554,6 +1645,7 @@ async def proxy(request: web.Request):
                     credential_kind(request.headers))
     # Monotonic: wall-clock jumps must not corrupt a latency sample.
     t0 = time.monotonic()
+    wait = max(0.0, t0 - request.get("arrived", t0))
     ttft = None
 
     body = b""
@@ -1591,6 +1683,9 @@ async def proxy(request: web.Request):
             )
     except Exception as exc:
         log(f"upstream error for {request.method} {path}: {exc!r}")
+        if accountable:
+            note_request(netid, agent, model, path, 502, 0, 0, wait, None,
+                         time.monotonic() - t0, False, False)
         if embed:
             return embed_unavailable_response()
         # vLLM is down, perhaps restarting with a different model: re-learn
@@ -1632,6 +1727,8 @@ async def proxy(request: web.Request):
             p, c = totals(found)
             record_later(netid, agent, model, p, c, upstream.status, streamed,
                          ttft=ttft)
+            note_request(netid, agent, model, path, upstream.status, p, c, wait,
+                         ttft, None, hit_limit, True)
             if unattrib:
                 note_unattributed(unattrib[0], unattrib[1], path, model, unattrib[2], p, c)
 
@@ -1696,8 +1793,11 @@ async def proxy(request: web.Request):
 
     if accountable:
         p, c = totals(found)
+        duration = time.monotonic() - t0
         record_later(netid, agent, model, p, c, upstream.status, streamed,
-                     ttft=ttft, duration=time.monotonic() - t0)
+                     ttft=ttft, duration=duration)
+        note_request(netid, agent, model, path, upstream.status, p, c, wait,
+                     ttft, duration, hit_limit, False)
         if hit_limit:
             limit, reasoning = limit_details(body)
             log(f"output limit reached {path} {netid}/{agent} model={model} "
@@ -1717,6 +1817,12 @@ async def on_startup(app):
     if UNATTRIBUTED_LOG:
         app["unattributed_flusher"] = asyncio.create_task(unattributed_flusher())
         log(f"unattributed-client summaries -> {UNATTRIBUTED_LOG} every {UNATTRIBUTED_FLUSH:.0f}s")
+    if REQUEST_LOG_DIR:
+        app["request_log_flusher"] = asyncio.create_task(request_log_flusher())
+        log(f"per-request timing log -> {REQUEST_LOG_DIR}/requests-<date>.jsonl every "
+            f"{REQUEST_LOG_FLUSH:.0f}s, kept {REQUEST_LOG_DAYS} days")
+    else:
+        log("per-request timing log: off")
     log(f"identity enforcement: {'ON' if REQUIRE_IDENTITY else 'off'}"
         + (f", exempt {sorted(IDENTITY_EXEMPT_ADDRS)}" if REQUIRE_IDENTITY else ""))
     log(f"scripted access (<netid>.{API_AGENT}): "
@@ -1750,6 +1856,7 @@ async def on_startup(app):
 
 
 async def on_cleanup(app):
+    flush_requests()
     flush_unattributed()
     flush_node_flags()
     if _session:
