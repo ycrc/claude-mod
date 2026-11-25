@@ -148,7 +148,9 @@ UNATTRIBUTED_MAX_KEYS = 2000   # bound memory if something sprays many agents/ad
 # status, in/out tokens, wait (s in the gateway's per-user queue and checks),
 # ttft (s from leaving the gateway to the first byte), dur (s from leaving the
 # gateway to the end), cut (reply hit its output limit), abort (client hung
-# up). Set the directory empty to disable.
+# up), h (client host: compute node, login node, or address), j (1 if the
+# user had a running job on that host, 0 if not; absent if unknown). Set the
+# directory empty to disable.
 REQUEST_LOG_DIR = os.environ.get(
     "PROXY_REQUEST_LOG_DIR", "/apps/services/coding-agents/state/requests")
 REQUEST_LOG_FLUSH = float(os.environ.get("PROXY_REQUEST_LOG_FLUSH", "30"))
@@ -492,8 +494,43 @@ _request_log = []
 _request_log_pruned = None
 
 
+LOGIN_NODE_RE = re.compile(r"^login\d*$")
+
+
+def _job_flag(host, users, netid):
+    if users is None:
+        # squeue -w fails for hosts that are not Slurm nodes: a login node
+        # never holds a job, anything else is unknown.
+        return 0 if host and LOGIN_NODE_RE.match(host) else None
+    return int(netid in users)
+
+
+def where_cached(addr, netid):
+    """(host, job flag) from the caches only: never waits."""
+    host = _host_cache.get(addr)
+    hit = _node_users.get(host) if host else None
+    return host or addr, _job_flag(host, hit[0] if hit else None, netid) if host else None
+
+
+async def where(addr, netid):
+    """(host, job flag), looking up what the caches do not have."""
+    try:
+        host = await client_node(addr)
+        users = await node_job_users(host, NODE_CACHE_TTL) if host else None
+    except Exception:
+        return addr, None
+    return host or addr, _job_flag(host, users, netid) if host else None
+
+
+async def note_request_later(addr, *fields):
+    """note_request after a host/job lookup, off the request's path so a slow
+    squeue never holds the user's slot."""
+    host, job = await where(addr, fields[0])
+    note_request(*fields, where=(host, job))
+
+
 def note_request(netid, agent, model, path, status, prompt, completion, wait,
-                 ttft, duration, cut, aborted):
+                 ttft, duration, cut, aborted, where=None):
     if not REQUEST_LOG_DIR or len(_request_log) >= REQUEST_LOG_MAX:
         return
     rec = {"t": time.time(), "n": netid, "a": agent, "m": model or "unknown",
@@ -507,6 +544,10 @@ def note_request(netid, agent, model, path, status, prompt, completion, wait,
         rec["cut"] = 1
     if aborted:
         rec["abort"] = 1
+    if where:
+        rec["h"] = where[0]
+        if where[1] is not None:
+            rec["j"] = where[1]
     _request_log.append(rec)
 
 
@@ -515,7 +556,7 @@ def note_busy(request, netid, agent):
     try:
         note_request(netid, agent, None, request.rel_url.path, 429, 0, 0,
                      time.monotonic() - request.get("arrived", time.monotonic()),
-                     None, None, False, False)
+                     None, None, False, False, where=where_cached(request.remote, netid))
     except Exception:
         pass
 
@@ -1685,7 +1726,8 @@ async def proxy(request: web.Request):
         log(f"upstream error for {request.method} {path}: {exc!r}")
         if accountable:
             note_request(netid, agent, model, path, 502, 0, 0, wait, None,
-                         time.monotonic() - t0, False, False)
+                         time.monotonic() - t0, False, False,
+                         where=where_cached(request.remote, netid))
         if embed:
             return embed_unavailable_response()
         # vLLM is down, perhaps restarting with a different model: re-learn
@@ -1728,7 +1770,8 @@ async def proxy(request: web.Request):
             record_later(netid, agent, model, p, c, upstream.status, streamed,
                          ttft=ttft)
             note_request(netid, agent, model, path, upstream.status, p, c, wait,
-                         ttft, None, hit_limit, True)
+                         ttft, None, hit_limit, True,
+                         where=where_cached(request.remote, netid))
             if unattrib:
                 note_unattributed(unattrib[0], unattrib[1], path, model, unattrib[2], p, c)
 
@@ -1796,8 +1839,10 @@ async def proxy(request: web.Request):
         duration = time.monotonic() - t0
         record_later(netid, agent, model, p, c, upstream.status, streamed,
                      ttft=ttft, duration=duration)
-        note_request(netid, agent, model, path, upstream.status, p, c, wait,
-                     ttft, duration, hit_limit, False)
+        if REQUEST_LOG_DIR:
+            asyncio.create_task(note_request_later(
+                request.remote, netid, agent, model, path, upstream.status, p, c,
+                wait, ttft, duration, hit_limit, False))
         if hit_limit:
             limit, reasoning = limit_details(body)
             log(f"output limit reached {path} {netid}/{agent} model={model} "
