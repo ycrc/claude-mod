@@ -184,6 +184,26 @@ USER_LIMIT_EXEMPT = frozenset(
     x.strip() for x in os.environ.get("PROXY_USER_LIMIT_EXEMPT", "").split(",") if x.strip())
 USER_LIMIT_LOG_EVERY = 60   # seconds between throttling summaries in the log
 
+# Per-user KV-cache budget. The request-count limit above does not see size:
+# 16 requests of ~200K tokens fill the engine's KV cache (3.49M tokens at
+# --gpu-memory-utilization 0.83), evicting everyone's cached context and
+# slowing every stream (2026-11-24: per-request output fell from ~130 to
+# ~9 tokens/s while one user's benchmark held the cache at 97%). This limit
+# estimates each chat request's footprint (body bytes / KV_BYTES_PER_TOKEN,
+# plus the reply allowance) and shares KV_BUDGET tokens between the users
+# with requests in flight: each may hold max(KV_FLOOR, KV_BUDGET / active).
+# A user's first in-flight request is always admitted, however large.
+#   PROXY_KV_LIMIT=off  -- nothing tracked
+#   PROXY_KV_LIMIT=log  -- tracked and logged ("would hold"), never delays
+#   PROXY_KV_LIMIT=enforce -- requests over the share wait (FIFO per user,
+#                          USER_QUEUE_TIMEOUT) until earlier ones finish
+# Embeddings run on their own server and are not counted.
+KV_LIMIT = os.environ.get("PROXY_KV_LIMIT", "off").strip().lower()
+KV_BUDGET = int(os.environ.get("PROXY_KV_BUDGET", "3000000"))
+KV_FLOOR = int(os.environ.get("PROXY_KV_FLOOR", "1000000"))
+KV_BYTES_PER_TOKEN = float(os.environ.get("PROXY_KV_BYTES_PER_TOKEN", "3.5"))
+KV_REPLY_TOKENS = int(os.environ.get("PROXY_KV_REPLY_TOKENS", "4096"))
+
 # Identity enforcement. When on, inference endpoints (/v1/...) refuse any
 # request that does not carry "<netid>.<agent>" with a recognised agent and a
 # netid that exists on this cluster -- i.e. the shared key, no key, a bare or
@@ -522,15 +542,15 @@ async def where(addr, netid):
     return host or addr, _job_flag(host, users, netid) if host else None
 
 
-async def note_request_later(addr, *fields):
+async def note_request_later(addr, kv, *fields):
     """note_request after a host/job lookup, off the request's path so a slow
     squeue never holds the user's slot."""
     host, job = await where(addr, fields[0])
-    note_request(*fields, where=(host, job))
+    note_request(*fields, where=(host, job), kv=kv)
 
 
 def note_request(netid, agent, model, path, status, prompt, completion, wait,
-                 ttft, duration, cut, aborted, where=None):
+                 ttft, duration, cut, aborted, where=None, kv=None):
     if not REQUEST_LOG_DIR or len(_request_log) >= REQUEST_LOG_MAX:
         return
     rec = {"t": time.time(), "n": netid, "a": agent, "m": model or "unknown",
@@ -544,6 +564,10 @@ def note_request(netid, agent, model, path, status, prompt, completion, wait,
         rec["cut"] = 1
     if aborted:
         rec["abort"] = 1
+    if kv and kv[0] is not None:
+        rec["kv"] = kv[0]          # estimated KV footprint (tokens)
+        if kv[1]:
+            rec["kvh"] = 1         # over the user's KV share: held (enforce) or would be (log)
     if where:
         rec["h"] = where[0]
         if where[1] is not None:
@@ -1125,6 +1149,124 @@ _embed_slots = UserSlots(max(EMBED_USER_MAX_INFLIGHT, 1), EMBED_BUDGET,
                          USER_MAX_QUEUE, USER_QUEUE_TIMEOUT)
 
 
+class KvBudget:
+    """Per-key share of the engine's KV cache, in estimated tokens.
+
+    Mirrors UserSlots, but each request weighs its estimated footprint and a
+    key's share is max(floor, budget / active keys). In "log" mode nothing
+    waits: requests that would have waited are only counted. A key's first
+    in-flight request is always admitted.
+    """
+
+    def __init__(self, mode, budget, floor, max_queue, timeout):
+        self.mode, self.budget, self.floor = mode, budget, floor
+        self.max_queue, self.timeout = max_queue, timeout
+        self._keys = {}    # key -> {"held": tokens, "n": requests, "queue": deque of (tokens, future)}
+        # Since the last summary: key -> [requests, would-hold/held, max in-flight tokens, max wait]
+        self.stats = {}
+
+    def share(self, extra_key=None):
+        active = len(self._keys) + (1 if extra_key is not None and extra_key not in self._keys else 0)
+        return max(self.floor, self.budget // max(active, 1))
+
+    def _fits(self, ent, tokens, key):
+        return ent["n"] == 0 or ent["held"] + tokens <= self.share(key)
+
+    def _stat(self, key):
+        return self.stats.setdefault(key, [0, 0, 0, 0.0])
+
+    async def acquire(self, key, tokens):
+        """Returns True if the request was (or, in log mode, would have been) held."""
+        ent = self._keys.get(key)
+        fits = ent is None or self._fits(ent, tokens, key)
+        if ent is None:
+            ent = self._keys[key] = {"held": 0, "n": 0, "queue": collections.deque()}
+        st = self._stat(key)
+        st[0] += 1
+        if self.mode != "enforce" or (fits and not ent["queue"]):
+            ent["held"] += tokens; ent["n"] += 1
+            st[2] = max(st[2], ent["held"])
+            if not fits:
+                st[1] += 1
+            return not fits
+        st[1] += 1
+        if len(ent["queue"]) >= self.max_queue:
+            self._drop_if_idle(key, ent)
+            raise UserBusy(f"{ent['n']} running holding about {ent['held']:,} tokens of "
+                           f"context and {len(ent['queue'])} waiting")
+        fut = asyncio.get_running_loop().create_future()
+        item = (tokens, fut)
+        ent["queue"].append(item)
+        t0 = time.monotonic()
+        try:
+            async with asyncio.timeout(self.timeout):
+                await fut
+        except BaseException as exc:
+            if fut.done() and not fut.cancelled():
+                self.release(key, tokens)
+            else:
+                fut.cancel()
+                try:
+                    ent["queue"].remove(item)
+                except ValueError:
+                    pass
+                self._drop_if_idle(key, ent)
+            if isinstance(exc, TimeoutError):
+                raise UserBusy(f"waited {self.timeout:g}s for room in this user's "
+                               "share of the model's memory")
+            raise
+        finally:
+            st[3] = max(st[3], time.monotonic() - t0)
+        st[2] = max(st[2], ent["held"])
+        return True
+
+    def release(self, key, tokens):
+        ent = self._keys.get(key)
+        if ent is None:
+            return
+        ent["held"] -= tokens; ent["n"] -= 1
+        self._drop_if_idle(key, ent)
+        self._dispatch()
+
+    def _drop_if_idle(self, key, ent):
+        if ent["n"] <= 0 and not ent["queue"] and self._keys.get(key) is ent:
+            del self._keys[key]
+            self._dispatch()
+
+    def _dispatch(self):
+        for key, ent in list(self._keys.items()):
+            q = ent["queue"]
+            while q:
+                tokens, fut = q[0]
+                if fut.done():
+                    q.popleft(); continue
+                if not self._fits(ent, tokens, key):
+                    break
+                q.popleft()
+                ent["held"] += tokens; ent["n"] += 1
+                fut.set_result(None)
+
+    def snapshot(self, key):
+        ent = self._keys.get(key)
+        return (ent["n"], ent["held"], len(ent["queue"])) if ent else (0, 0, 0)
+
+
+_kv_budget = KvBudget(KV_LIMIT, KV_BUDGET, KV_FLOOR, USER_MAX_QUEUE, USER_QUEUE_TIMEOUT)
+
+
+def kv_estimate(body):
+    """Estimated KV footprint of a request: prompt from the body size, plus the
+    reply allowance (the request's own output limit if smaller)."""
+    reply = KV_REPLY_TOKENS
+    try:
+        limit, _ = limit_details(body)
+        if isinstance(limit, int) and 0 < limit < reply:
+            reply = limit
+    except Exception:
+        pass
+    return int(len(body) / KV_BYTES_PER_TOKEN) + reply
+
+
 def limit_key(netid, remote):
     """Key the per-user limit applies to, or None if exempt/disabled."""
     if USER_MAX_INFLIGHT <= 0 or netid in USER_LIMIT_EXEMPT:
@@ -1268,6 +1410,20 @@ async def user_limit_logger():
                     f"cap={_user_slots.cap()} active_users={len(_user_slots._keys)}")
         except Exception as exc:
             log(f"user limit logger error: {exc!r}")
+        if KV_LIMIT in ("log", "enforce"):
+            try:
+                stats, _kv_budget.stats = _kv_budget.stats, {}
+                verb = "held" if KV_LIMIT == "enforce" else "would_hold"
+                for key, (n, over, peak, wait) in sorted(stats.items()):
+                    if not over:
+                        continue
+                    running, held, waiting = _kv_budget.snapshot(key)
+                    log(f"kv budget ({KV_LIMIT}): {key} requests={n} {verb}={over} "
+                        f"peak_tokens={peak:,} max_wait={wait:.1f}s now running={running} "
+                        f"tokens={held:,} waiting={waiting} share={_kv_budget.share():,} "
+                        f"active_users={len(_kv_budget._keys)}")
+            except Exception as exc:
+                log(f"kv budget logger error: {exc!r}")
 
 
 _netid_cache = {}   # netid -> (exists, monotonic expiry)
@@ -1666,7 +1822,22 @@ async def handle(request: web.Request):
             note_busy(request, netid, agent)
             return busy_response(request.rel_url.path, str(exc))
         try:
-            return await proxy(request)
+            if KV_LIMIT not in ("log", "enforce"):
+                return await proxy(request)
+            try:
+                kv = kv_estimate(await request.read())
+            except Exception:
+                return await proxy(request)     # never let the estimate break inference
+            request["kv_est"] = kv
+            try:
+                request["kv_hold"] = await _kv_budget.acquire(key, kv)
+            except UserBusy as exc:
+                note_busy(request, netid, agent)
+                return busy_response(request.rel_url.path, str(exc))
+            try:
+                return await proxy(request)
+            finally:
+                _kv_budget.release(key, kv)
         finally:
             _user_slots.release(key)
     finally:
@@ -1771,7 +1942,8 @@ async def proxy(request: web.Request):
                          ttft=ttft)
             note_request(netid, agent, model, path, upstream.status, p, c, wait,
                          ttft, None, hit_limit, True,
-                         where=where_cached(request.remote, netid))
+                         where=where_cached(request.remote, netid),
+                         kv=(request.get("kv_est"), request.get("kv_hold")))
             if unattrib:
                 note_unattributed(unattrib[0], unattrib[1], path, model, unattrib[2], p, c)
 
@@ -1841,7 +2013,8 @@ async def proxy(request: web.Request):
                      ttft=ttft, duration=duration)
         if REQUEST_LOG_DIR:
             asyncio.create_task(note_request_later(
-                request.remote, netid, agent, model, path, upstream.status, p, c,
+                request.remote, (request.get("kv_est"), request.get("kv_hold")),
+                netid, agent, model, path, upstream.status, p, c,
                 wait, ttft, duration, hit_limit, False))
         if hit_limit:
             limit, reasoning = limit_details(body)
@@ -1889,6 +2062,9 @@ async def on_startup(app):
             + ", ".join(f"{p}* from {a}" for a, p in sorted(AGENT_MODEL_PREFIXES.items())))
     if MODEL_ALIAS:
         app["served_model_watcher"] = asyncio.create_task(served_model_watcher())
+    log(f"kv budget: {KV_LIMIT}" + (f", {KV_BUDGET:,} tokens shared by active users, at least "
+        f"{KV_FLOOR:,} each; estimate = bytes/{KV_BYTES_PER_TOKEN:g} + reply {KV_REPLY_TOKENS}"
+        if KV_LIMIT in ("log", "enforce") else ""))
     if USER_MAX_INFLIGHT > 0:
         app["user_limit_logger"] = asyncio.create_task(user_limit_logger())
         share = (f"budget {ENGINE_BUDGET} shared by active users, at least "
