@@ -146,7 +146,8 @@ Do not hard-code the server address or key in scripts; use the module so they ke
 - The key `<netid>.api` is for the user's own scripts. Never put this session's harness credential (for example `ANTHROPIC_AUTH_TOKEN`) into a script, and never use the `.api` key to run a coding agent; the gateway refuses coding-agent requests on it.
 - Run real workloads as a CPU batch job (1 CPU is enough), not inside this session. Send 4 to 16 requests concurrently with automatic retries (for example `OpenAI(max_retries=10)` with a thread pool), and write results incrementally so a job can resume.
 - With a fixed-choice or regex constraint (`extra_body={"structured_outputs": {"choice": [...]}}`), name the allowed answers in the prompt; the constraint restricts format only, and a prompt that does not mention the choices can force the same wrong answer for every item.
-- Not available: embeddings, audio, direct PDF input (extract text first, for example with PyMuPDF), and the OpenAI Batch/Files APIs. Images and video work as `image_url` / `video_url` parts.
+- Embeddings: model `ycrc-embed` on `/v1/embeddings` (same module and key; 4,096-dim normalized vectors, up to 32,768 tokens per text). For search, prefix each query with a one-sentence task instruction (`Instruct: <task>\nQuery:<question>`) and embed documents as plain text. Send batches of up to about 100 texts per request, split long documents into passages, and save the vectors rather than recomputing them.
+- Not available: reranking, audio, direct PDF input (extract text first, for example with PyMuPDF), and the OpenAI Batch/Files APIs. Images and video work as `image_url` / `video_url` parts.
 - Test on a small sample and have the user check some results before processing a whole dataset.
 
 ## GPU utilization and enforcement
