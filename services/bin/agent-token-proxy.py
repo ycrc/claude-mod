@@ -203,6 +203,11 @@ KV_BUDGET = int(os.environ.get("PROXY_KV_BUDGET", "3000000"))
 KV_FLOOR = int(os.environ.get("PROXY_KV_FLOOR", "1000000"))
 KV_BYTES_PER_TOKEN = float(os.environ.get("PROXY_KV_BYTES_PER_TOKEN", "3.5"))
 KV_REPLY_TOKENS = int(os.environ.get("PROXY_KV_REPLY_TOKENS", "4096"))
+# Embedded images (base64 in data: URIs or Anthropic "data" fields) are not
+# text: their bytes are left out of the estimate and each image counts as
+# KV_IMAGE_TOKENS instead (2026-11-29: counting image bytes as text overstated
+# image requests ~90x, so log mode flagged half of one user's requests).
+KV_IMAGE_TOKENS = int(os.environ.get("PROXY_KV_IMAGE_TOKENS", "2048"))
 
 # Identity enforcement. When on, inference endpoints (/v1/...) refuse any
 # request that does not carry "<netid>.<agent>" with a recognised agent and a
@@ -1254,9 +1259,21 @@ class KvBudget:
 _kv_budget = KvBudget(KV_LIMIT, KV_BUDGET, KV_FLOOR, USER_MAX_QUEUE, USER_QUEUE_TIMEOUT)
 
 
+_B64 = rb"(?:[A-Za-z0-9+/=]|\\/){100,}"
+EMBEDDED_IMAGE_RE = re.compile(rb"base64," + _B64 + rb"|\"data\"\s*:\s*\"" + _B64 + rb"\"")
+
+
 def kv_estimate(body):
-    """Estimated KV footprint of a request: prompt from the body size, plus the
-    reply allowance (the request's own output limit if smaller)."""
+    """Estimated KV footprint of a request: prompt from the body size (embedded
+    image data replaced by KV_IMAGE_TOKENS per image), plus the reply
+    allowance (the request's own output limit if smaller)."""
+    size, images = len(body), 0
+    try:
+        for m in EMBEDDED_IMAGE_RE.finditer(body):
+            size -= m.end() - m.start()
+            images += 1
+    except Exception:
+        pass
     reply = KV_REPLY_TOKENS
     try:
         limit, _ = limit_details(body)
@@ -1264,7 +1281,7 @@ def kv_estimate(body):
             reply = limit
     except Exception:
         pass
-    return int(len(body) / KV_BYTES_PER_TOKEN) + reply
+    return int(size / KV_BYTES_PER_TOKEN) + images * KV_IMAGE_TOKENS + reply
 
 
 def limit_key(netid, remote):
@@ -2063,7 +2080,8 @@ async def on_startup(app):
     if MODEL_ALIAS:
         app["served_model_watcher"] = asyncio.create_task(served_model_watcher())
     log(f"kv budget: {KV_LIMIT}" + (f", {KV_BUDGET:,} tokens shared by active users, at least "
-        f"{KV_FLOOR:,} each; estimate = bytes/{KV_BYTES_PER_TOKEN:g} + reply {KV_REPLY_TOKENS}"
+        f"{KV_FLOOR:,} each; estimate = bytes/{KV_BYTES_PER_TOKEN:g} + {KV_IMAGE_TOKENS} per "
+        f"embedded image + reply {KV_REPLY_TOKENS}"
         if KV_LIMIT in ("log", "enforce") else ""))
     if USER_MAX_INFLIGHT > 0:
         app["user_limit_logger"] = asyncio.create_task(user_limit_logger())
