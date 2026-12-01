@@ -1217,8 +1217,7 @@ class KvBudget:
                     pass
                 self._drop_if_idle(key, ent)
             if isinstance(exc, TimeoutError):
-                raise UserBusy(f"waited {self.timeout:g}s for room in this user's "
-                               "share of the model's memory")
+                raise UserBusy(f"waited {self.timeout:g}s for room")
             raise
         finally:
             st[3] = max(st[3], time.monotonic() - t0)
@@ -1295,11 +1294,16 @@ def limit_key(netid, remote):
 
 def busy_response(path, reason, slots=None):
     slots = slots or _user_slots
-    kind = ("per user for scripts (<netid>.api)" if slots is _api_slots
-            else "embedding requests per user" if slots is _embed_slots else "per user")
-    msg = (f"Too many concurrent requests for this user ({reason}). This "
-           f"shared model currently allows {slots.cap()} at a time {kind}; "
-           "please retry shortly.")
+    if slots is _kv_budget:
+        msg = (f"This user's requests are already using their share of the shared "
+               f"model's memory ({reason}). Long requests run fewer at a time while "
+               "other people are using the model; please retry shortly.")
+    else:
+        kind = ("per user for scripts (<netid>.api)" if slots is _api_slots
+                else "embedding requests per user" if slots is _embed_slots else "per user")
+        msg = (f"Too many concurrent requests for this user ({reason}). This "
+               f"shared model currently allows {slots.cap()} at a time {kind}; "
+               "please retry shortly.")
     if path.startswith("/v1/messages"):
         payload = {"type": "error",
                    "error": {"type": "rate_limit_error", "message": msg}}
@@ -1842,7 +1846,13 @@ async def handle(request: web.Request):
             if KV_LIMIT not in ("log", "enforce"):
                 return await proxy(request)
             try:
-                kv = kv_estimate(await request.read())
+                body = await request.read()
+            except ConnectionError:
+                # The client hung up while its request was still arriving: nothing to
+                # forward (retrying the read in proxy() only logged a traceback).
+                return web.Response(status=400, text="client disconnected")
+            try:
+                kv = kv_estimate(body)
             except Exception:
                 return await proxy(request)     # never let the estimate break inference
             request["kv_est"] = kv
@@ -1850,7 +1860,7 @@ async def handle(request: web.Request):
                 request["kv_hold"] = await _kv_budget.acquire(key, kv)
             except UserBusy as exc:
                 note_busy(request, netid, agent)
-                return busy_response(request.rel_url.path, str(exc))
+                return busy_response(request.rel_url.path, str(exc), _kv_budget)
             try:
                 return await proxy(request)
             finally:
