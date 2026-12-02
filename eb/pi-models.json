@@ -9,13 +9,17 @@
           "id": "ycrc-local",
           "input": ["text", "image"],
           "contextWindow": 262000,
-          "maxTokens": 16384
+          "maxTokens": 16384,
+          "reasoning": true,
+          "thinkingLevelMap": {"off": "none", "xhigh": "xhigh"}
         },
         {
           "id": "ycrc-local-think",
           "input": ["text", "image"],
           "contextWindow": 262000,
-          "maxTokens": 16384
+          "maxTokens": 16384,
+          "reasoning": true,
+          "thinkingLevelMap": {"off": "none", "xhigh": "xhigh"}
         }
       ]
     }

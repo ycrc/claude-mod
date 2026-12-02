@@ -89,10 +89,14 @@ check "pi session used the served model"       'grep -q "\"modelId\":\"$served\"
 check "copilot providers file lists the served model with vision" 'python3 -c "import json,sys; c=json.load(open(sys.argv[1])); sys.exit(not any(m[\"id\"]==sys.argv[2] and m[\"capabilities\"][\"supports\"][\"vision\"] for m in c[\"models\"]))" "$HOME/.cache/ycrc-launcher/copilot-providers.json" "$served"'
 check "copilot session used the served model"  'grep -q "\"selectedModel\": *\"[^\"]*$served\"" "$(ls -t "$HOME"/.copilot-ycrc/session-state/*/events.jsonl | head -1)"'
 
-echo "== extended reasoning through the alias"
+echo "== users choose reasoning effort in the harness"
 W="$E/think"; mkdir -p "$W"; cd "$W"
-out="$(YCRC_THINKING=1 timeout 600 claude "${xb[@]}" -p "Reply with only the word OK." --dangerously-skip-permissions 2>&1)"; rc=$?
-check "claude with YCRC_THINKING=1 (ycrc-local-think) answers" '[[ $rc == 0 ]] && grep -q "OK" <<< "$out"'
+out="$(timeout 600 claude "${xb[@]}" --effort low -p "Reply with only the word OK." --dangerously-skip-permissions 2>&1)"; rc=$?
+check "claude --effort low answers" '[[ $rc == 0 ]] && grep -q "OK" <<< "$out"'
+check "pi module settings carry a default thinking level" 'grep -q "\"defaultThinkingLevel\"" "$HOME/.pi-ycrc/settings.json"'
+check "claude module settings carry a default effort" 'grep -q "\"effortLevel\"" "$HOME/.claude-ycrc/settings.json"'
+check "claude effort is not pinned by the launcher" '! grep -q "CLAUDE_CODE_EFFORT_LEVEL" "$(command -v claude)"'
+check "pi model list marks the model reasoning-capable" 'python3 -c "import json,sys; c=json.load(open(sys.argv[1])); sys.exit(not all(m.get(\"reasoning\") and m.get(\"thinkingLevelMap\",{}).get(\"off\")==\"none\" for p in c[\"providers\"].values() for m in p[\"models\"]))" "$HOME/.cache/ycrc-launcher/pi-models.json"'
 
 echo "== interactive codex starts"
 # Interactive codex (not codex exec) starts a background app-server and

@@ -221,26 +221,9 @@ source "$provider_config"
 : "${YCRC_AGENT_MAX_OUTPUT:?Error: YCRC_AGENT_MAX_OUTPUT missing from $provider_config}"
 : "${YCRC_AGENT_MAX_PROMPT:?Error: YCRC_AGENT_MAX_PROMPT missing from $provider_config}"
 : "${YCRC_CLAUDE_BASE_URL:?Error: YCRC_CLAUDE_BASE_URL missing from $provider_config}"
-: "${YCRC_CLAUDE_EFFORT:?Error: YCRC_CLAUDE_EFFORT missing from $provider_config}"
 : "${YCRC_COPILOT_BASE_URL:?Error: YCRC_COPILOT_BASE_URL missing from $provider_config}"
 cluster_name="$YCRC_CLUSTER"
 
-# Extended reasoning opt-in.
-#
-# Set YCRC_THINKING=1 before launching to run the session with the model's
-# reasoning mode enabled, for example:
-#
-#     YCRC_THINKING=1 pi
-#
-# This selects a virtual model name that the YCRC inference gateway recognises:
-# the gateway serves it with the real model and reasoning switched on. The
-# model name is used because it is the one setting that reaches the gateway
-# from every harness; the launcher cannot add headers to a harness's own HTTP
-# requests.
-#
-# Reasoning produces noticeably more output and a slower first token, so it is
-# off unless the user asks for it AND the administrator has configured a
-# suffix. Clearing YCRC_AGENT_THINK_SUFFIX disables the feature entirely.
 # Credential presented to the inference endpoint.
 #
 # With user-scoped auth enabled, the launcher sends "<netid>.<agent>" instead
@@ -292,11 +275,11 @@ for m in models:
 fi
 # --- END model name ---
 
+# Reasoning effort is the user's choice, made in each harness (Claude Code
+# /effort or --effort, Codex model_reasoning_effort, Pi --thinking or
+# Shift+Tab, Copilot --reasoning-effort). The gateway maps every harness's
+# values onto the model's levels; the server default is low.
 agent_model="$base_model"
-if [[ "${YCRC_THINKING:-0}" == "1" && -n "${YCRC_AGENT_THINK_SUFFIX:-}" ]]; then
-    agent_model="${base_model}${YCRC_AGENT_THINK_SUFFIX}"
-    printf 'Extended reasoning enabled for this session (model: %s).\n' "$agent_model" >&2
-fi
 
 # Persistent client state directories. They are deliberately separate from
 # users' normal harness state so the YCRC-managed clients cannot modify an
@@ -667,6 +650,40 @@ install_instructions "${pi_home}/AGENTS.md" "${user_pi_dir}/AGENTS.md"
 install_instructions "${copilot_home}/copilot-instructions.md" "${user_copilot_dir}/copilot-instructions.md"
 # --- END user configuration import ---
 
+# Default reasoning effort, the same in every harness. Codex and Copilot send
+# no effort unless the user picks one, so they get the server default (low).
+# Claude Code would send "high" (served as medium) and Pi "medium", so their
+# default is written into the user's own module settings -- only when no level
+# is set there yet (including one imported from their own configuration), so
+# a saved choice, /effort, Pi's level picker and command-line flags still win.
+# Empty YCRC_AGENT_DEFAULT_EFFORT leaves each harness's own default.
+case "$agent" in
+    claude) effort_settings="${claude_config_dir}/settings.json"; effort_key=effortLevel ;;
+    pi)     effort_settings="${pi_home}/settings.json";           effort_key=defaultThinkingLevel ;;
+    *)      effort_settings="" ;;
+esac
+if [[ -n "$effort_settings" && -n "${YCRC_AGENT_DEFAULT_EFFORT:-}" && ! -L "$effort_settings" ]]; then
+    python3 -I - "$effort_settings" "$effort_key" "$YCRC_AGENT_DEFAULT_EFFORT" <<'PY' ||
+import json, os, sys, tempfile
+target, key, effort = sys.argv[1:]
+settings = {}
+if os.path.exists(target):
+    with open(target) as f:
+        settings = json.load(f)
+if not isinstance(settings, dict):
+    sys.exit(1)
+if key not in settings:
+    settings[key] = effort
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".effort-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(settings, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+PY
+    echo "Note: could not set the default reasoning effort in ${effort_settings}." >&2
+fi
+
 # Claude, Codex and Pi get real, user-writable skill directories. The
 # YCRC-managed skills are linked into those directories individually, so users
 # can inspect the managed skills from the host and add their own skills
@@ -881,7 +898,7 @@ if [[ "$agent" == codex ]]; then
         sed -i -E "s|^[[:space:]]*base_url[[:space:]]*=.*$|base_url = \"${codex_site_base_url}\"|" "$codex_user_config"
     fi
 
-    # Codex takes its model only from this file, so the reasoning opt-in has to be
+    # Codex takes its model only from this file, so the session's model name is
     # written here rather than passed as an environment variable like the others.
     if grep -qE '^[[:space:]]*model[[:space:]]*=' "$codex_user_config"; then
         sed -i -E "s|^[[:space:]]*model[[:space:]]*=.*$|model = \"${agent_model}\"|" "$codex_user_config"
@@ -1587,7 +1604,6 @@ case "$agent" in
             --env "ANTHROPIC_MODEL=${agent_model}"
             --env "ANTHROPIC_SMALL_FAST_MODEL=${base_model}"
             --env "ANTHROPIC_AUTH_TOKEN=${agent_auth}"
-            --env "CLAUDE_CODE_EFFORT_LEVEL=${YCRC_CLAUDE_EFFORT:-xhigh}"
             # Prompt budget and output cap, as for Copilot: they sum to the
             # model's context, so a turn can never exceed it. With the full
             # context and Claude Code's default 32000-token output, long
