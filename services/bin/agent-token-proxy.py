@@ -126,6 +126,9 @@ EFFORT_MAP = json.loads(os.environ.get("PROXY_EFFORT_MAP") or json.dumps({
 # "think harder" still means something once reasoning is on by default.
 # Empty: leave it to the template (whose own default is xhigh).
 THINK_EFFORT = os.environ.get("PROXY_THINK_EFFORT", "medium")
+# Treat a Claude Code /v1/messages request without `thinking` as thinking
+# off (see rewrite_request). Set 0 to leave such requests at the server default.
+CLAUDE_THINKING_OFF_WHEN_ABSENT = os.environ.get("PROXY_CLAUDE_THINKING_OFF", "1") == "1"
 
 # Unattributed-client log. Requests that carry no usable identity (no key,
 # the shared upstream key, or a malformed credential) are summarised here so
@@ -984,6 +987,17 @@ def rewrite_request(path, body, agent=None, penalty=0):
         if payload.get("priority", 0) != want:
             payload["priority"] = want
             changed = True
+
+    # Claude Code always sends a `thinking` object on /v1/messages, except when
+    # the user has turned thinking off (alwaysThinkingEnabled: false), which it
+    # signals only by omitting the field. vLLM then applies the server default
+    # (thinking on), so make the omission explicit. Checked against Claude Code
+    # 2.1.314 on 2026-12-02: every other request carried the field.
+    if (CLAUDE_THINKING_OFF_WHEN_ABSENT and agent == "claude"
+            and path.startswith("/v1/messages") and "thinking" not in payload
+            and not think_requested):
+        payload["thinking"] = {"type": "disabled"}
+        changed = True
 
     eff_changed, effort_seen = normalise_effort(payload)
     changed = changed or eff_changed
