@@ -368,6 +368,49 @@ API_SHARE = min(max(float(os.environ.get("PROXY_API_SHARE", "0.75")), 0.0), 1.0)
 # priority field; scripts using it keep normal priority.
 API_PRIORITY = int(os.environ.get("PROXY_API_PRIORITY", "0"))
 PRIORITY_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/responses")
+# Fair share within each priority class (2026-12-02, "layered"): a user's recent
+# use -- request-seconds, decaying with a FAIR_HALF_LIFE half-life, summed over
+# all their clients -- adds a penalty to their priority, so under contention
+# light users go first. Classes never cross: interactive stays 0-9, scripts
+# start at API_PRIORITY (10). FAIR_TIERS = "seconds:penalty,...", e.g.
+# "5000:3,20000:6" (calibrated 2026-12-02: interactive users peak ~4,200,
+# heavy scripts run 9,000-58,000). Modes: off | log (penalty recorded in the
+# request log as "fp", not applied) | on. Needs API_PRIORITY (vLLM priority
+# scheduling). /v1/messages (Claude Code) has no priority field in vLLM, so it
+# always runs at 0 and is unaffected.
+FAIR_SHARE = os.environ.get("PROXY_FAIR_SHARE", "off").strip().lower()
+FAIR_HALF_LIFE = float(os.environ.get("PROXY_FAIR_HALF_LIFE", "3600"))
+FAIR_TIERS = sorted((float(a), int(b)) for a, b in
+                    (x.split(":", 1) for x in os.environ.get("PROXY_FAIR_TIERS", "5000:3,20000:6").split(",") if ":" in x))
+_fair_usage = {}   # netid -> (decayed request-seconds, monotonic time of last update)
+
+
+def fair_usage(netid, now=None):
+    v, t = _fair_usage.get(netid, (0.0, None))
+    if t is None:
+        return 0.0
+    now = time.monotonic() if now is None else now
+    return v * 0.5 ** ((now - t) / FAIR_HALF_LIFE)
+
+
+def fair_record(netid, seconds):
+    if FAIR_SHARE not in ("log", "on") or not netid or seconds <= 0:
+        return
+    now = time.monotonic()
+    _fair_usage[netid] = (fair_usage(netid, now) + seconds, now)
+    if len(_fair_usage) > 20000:     # bound memory: forget users idle for days
+        for k in [k for k in _fair_usage if fair_usage(k, now) < 1]:
+            del _fair_usage[k]
+
+
+def fair_penalty(netid):
+    if FAIR_SHARE not in ("log", "on"):
+        return 0
+    used, pen = fair_usage(netid), 0
+    for threshold, p in FAIR_TIERS:
+        if used >= threshold:
+            pen = p
+    return pen
 
 # Embedding model on a second vLLM (2026-11). Requests to EMBED_PATHS go to
 # EMBED_UPSTREAM; EMBED_ALIAS names it as MODEL_ALIAS names the chat model, so
@@ -613,6 +656,8 @@ def note_request(netid, agent, model, path, status, prompt, completion, wait,
         rec["kv"] = kv[0]          # estimated KV footprint (tokens)
         if kv[1]:
             rec["kvh"] = 1         # over the user's KV share: held (enforce) or would be (log)
+    if kv and len(kv) > 2 and kv[2]:
+        rec["fp"] = kv[2]          # fair-share priority penalty (applied in "on", recorded in "log")
     if where:
         rec["h"] = where[0]
         if where[1] is not None:
@@ -868,7 +913,7 @@ def rewrite_tool_references(payload):
     return n
 
 
-def rewrite_request(path, body, agent=None):
+def rewrite_request(path, body, agent=None, penalty=0):
     """Apply request rewrites; return (body, model-to-account-under).
 
     Two rewrites happen here:
@@ -935,7 +980,7 @@ def rewrite_request(path, body, agent=None):
             pass
 
     if API_PRIORITY and path.startswith(PRIORITY_PATHS):
-        want = API_PRIORITY if agent == API_AGENT else 0
+        want = (API_PRIORITY if agent == API_AGENT else 0) + (penalty if FAIR_SHARE == "on" else 0)
         if payload.get("priority", 0) != want:
             payload["priority"] = want
             changed = True
@@ -1975,7 +2020,8 @@ async def proxy(request: web.Request):
         else:
             if MODEL_ALIAS and _served_model is None:
                 await refresh_served_model()
-            body, model = rewrite_request(path, body, agent)
+            request["fair_pen"] = fair_penalty(netid) if netid != "unattributed" else 0
+            body, model = rewrite_request(path, body, agent, request["fair_pen"])
     elif request.method not in ("GET", "HEAD", "OPTIONS"):
         body = await request.read()
 
@@ -2114,9 +2160,11 @@ async def proxy(request: web.Request):
         duration = time.monotonic() - t0
         record_later(netid, agent, model, p, c, upstream.status, streamed,
                      ttft=ttft, duration=duration)
+        if not embed and netid != "unattributed":
+            fair_record(netid, duration)
         if REQUEST_LOG_DIR:
             asyncio.create_task(note_request_later(
-                request.remote, (request.get("kv_est"), request.get("kv_hold")),
+                request.remote, (request.get("kv_est"), request.get("kv_hold"), request.get("fair_pen")),
                 netid, agent, model, path, upstream.status, p, c,
                 wait, ttft, duration, hit_limit, False))
         if hit_limit:
@@ -2158,6 +2206,9 @@ async def on_startup(app):
     log(f"embeddings: {EMBED_PATHS[0]} -> {EMBED_UPSTREAM}, alias {EMBED_ALIAS!r}, "
         f"per-user budget {EMBED_BUDGET} (at least {EMBED_USER_MAX_INFLIGHT} each)"
         if EMBED_UPSTREAM else "embeddings: off (PROXY_EMBED_UPSTREAM not set)")
+    log(f"fair share: {FAIR_SHARE}" + (f", half-life {FAIR_HALF_LIFE:g}s, penalties "
+        + ", ".join(f"+{p} from {t:g} request-s" for t, p in FAIR_TIERS)
+        + " (within each class; /v1/messages unaffected)" if FAIR_SHARE in ("log", "on") else ""))
     log(f"script priority: {API_PRIORITY} (others 0)" if API_PRIORITY
         else "script priority: off (vLLM needs --scheduling-policy priority first)")
     if MODEL_ALIAS and AGENT_MODEL_PREFIXES:
