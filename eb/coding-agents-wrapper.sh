@@ -684,6 +684,30 @@ PY
     echo "Note: could not set the default reasoning effort in ${effort_settings}." >&2
 fi
 
+# One-time notices. Each is shown at most once per user, in the terminal (the
+# model never sees it), and recorded by a marker file. Users who have never run
+# the harness get the marker without the message: the change is news only to
+# those who used the old behaviour. A marker that cannot be written means the
+# notice may show again; it never stops the launch.
+notice_dir="${host_home}/.cache/ycrc-launcher/notices"
+show_notice_once() {
+    local id="$1" used_before="$2" text="$3"
+    [[ -e "${notice_dir}/${id}" ]] && return 0
+    if [[ "$used_before" == true ]]; then
+        printf '\n%s\n\n' "$text" >&2
+    fi
+    mkdir -p -m 0700 -- "$notice_dir" 2>/dev/null && : > "${notice_dir}/${id}" 2>/dev/null || true
+}
+if [[ "$agent" == claude ]]; then
+    claude_used_before=false
+    [[ -d "${claude_config_dir}/projects" ]] && claude_used_before=true
+    show_notice_once claude-effort-1.13 "$claude_used_before" \
+"Note: Claude now starts at low reasoning effort, which is faster. Until December 2026
+it always ran at the highest effort. For harder problems, type /effort in a session,
+or start Claude with: claude --effort high  (or --effort max, the previous setting).
+This message is shown once."
+fi
+
 # Claude, Codex and Pi get real, user-writable skill directories. The
 # YCRC-managed skills are linked into those directories individually, so users
 # can inspect the managed skills from the host and add their own skills

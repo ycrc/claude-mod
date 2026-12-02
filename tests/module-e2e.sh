@@ -1,5 +1,5 @@
 #!/bin/bash
-# End-to-end test of local-coding-agents/$V (MODULE_VERSION, default 1.13) from an EasyBuild install tree
+# End-to-end test of local-coding-agents/$V (MODULE_VERSION, default 1.14) from an EasyBuild install tree
 # (MODULE_ROOT, default the test install; set it to /apps/software/system to
 # check production)
 # Run inside a Slurm allocation. Sends a few small requests to
@@ -7,7 +7,7 @@
 set -uo pipefail
 source /etc/profile.d/modules.sh
 T="${MODULE_ROOT:-$HOME/project/generalagents/test-install/system}"
-V="${MODULE_VERSION:-1.13}"
+V="${MODULE_VERSION:-1.14}"
 E="${E2E_WORKDIR:-$HOME/scratch/coding-agents-e2e}"
 # Each harness reads the managed policy and skills through links into its
 # module's share/ directory. Production lives under /apps, which the launcher
@@ -95,6 +95,7 @@ out="$(timeout 600 claude "${xb[@]}" --effort low -p "Reply with only the word O
 check "claude --effort low answers" '[[ $rc == 0 ]] && grep -q "OK" <<< "$out"'
 check "pi module settings carry a default thinking level" 'grep -q "\"defaultThinkingLevel\"" "$HOME/.pi-ycrc/settings.json"'
 check "claude module settings carry a default effort" 'grep -q "\"effortLevel\"" "$HOME/.claude-ycrc/settings.json"'
+check "claude effort notice recorded as shown" '[[ -e "$HOME/.cache/ycrc-launcher/notices/claude-effort-1.13" ]]'
 check "claude effort is not pinned by the launcher" '! grep -q "CLAUDE_CODE_EFFORT_LEVEL" "$(command -v claude)"'
 check "pi model list marks the model reasoning-capable" 'python3 -c "import json,sys; c=json.load(open(sys.argv[1])); sys.exit(not all(m.get(\"reasoning\") and m.get(\"thinkingLevelMap\",{}).get(\"off\")==\"none\" for p in c[\"providers\"].values() for m in p[\"models\"]))" "$HOME/.cache/ycrc-launcher/pi-models.json"'
 
