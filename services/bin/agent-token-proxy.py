@@ -183,6 +183,26 @@ USER_QUEUE_TIMEOUT = float(os.environ.get("PROXY_USER_QUEUE_TIMEOUT", "300"))
 USER_LIMIT_EXEMPT = frozenset(
     x.strip() for x in os.environ.get("PROXY_USER_LIMIT_EXEMPT", "").split(",") if x.strip())
 USER_LIMIT_LOG_EVERY = 60   # seconds between throttling summaries in the log
+# Shrinking per-user minimum (2026-12-02). USER_MAX_INFLIGHT is each user's
+# guaranteed minimum, but with many active users those minimums add up past
+# ENGINE_BUDGET (20 users x 8 = 160 running, where Flash-Next streams at
+# <20 tok/s). "users:minimum,..." lowers the minimum as more users are active,
+# e.g. "1:8,5:4,9:2,17:1" keeps the total at or under 32 up to 32 users.
+# Extra requests wait in each user's own queue. Empty = fixed minimum.
+def _tier_list(text):
+    out = []
+    for part in (text or "").split(","):
+        if ":" in part:
+            a, b = part.split(":", 1)
+            out.append((int(a), int(b)))
+    return sorted(out)
+def _tier_value(tiers, active, default):
+    value = default
+    for n, v in tiers:
+        if active >= n:
+            value = v
+    return value
+USER_FLOOR_TIERS = _tier_list(os.environ.get("PROXY_USER_FLOOR_TIERS", ""))
 
 # Per-user KV-cache budget. The request-count limit above does not see size:
 # 16 requests of ~200K tokens fill the engine's KV cache (3.49M tokens at
@@ -220,6 +240,8 @@ def _parse_tiers(text):
             tiers.append((int(n), int(t)))
     return sorted(tiers)
 KV_TIERS = _parse_tiers(os.environ.get("PROXY_KV_TIERS", ""))
+# Shrinking per-user KV minimum, same idea: "1:600000,5:300000,9:150000,17:100000".
+KV_FLOOR_TIERS = _parse_tiers(os.environ.get("PROXY_KV_FLOOR_TIERS", ""))
 KV_ACTIVE_WINDOW = float(os.environ.get("PROXY_KV_ACTIVE_WINDOW", "0"))
 # Embedded images (base64 in data: URIs or Anthropic "data" fields) are not
 # text: their bytes are left out of the estimate and each image counts as
@@ -1074,8 +1096,9 @@ class UserSlots:
     of users seen. Each key's waiters are served FIFO.
     """
 
-    def __init__(self, floor, budget, max_queue, timeout, cap_fn=None):
+    def __init__(self, floor, budget, max_queue, timeout, cap_fn=None, floor_tiers=()):
         self.floor, self.budget = floor, budget
+        self.floor_tiers = list(floor_tiers)
         self.max_queue, self.timeout = max_queue, timeout
         self.cap_fn = cap_fn   # overrides floor/budget when set
         self._keys = {}    # key -> {"held": int, "queue": deque of futures}
@@ -1085,9 +1108,11 @@ class UserSlots:
     def cap(self):
         if self.cap_fn is not None:
             return self.cap_fn()
+        active = max(len(self._keys), 1)
+        floor = _tier_value(self.floor_tiers, active, self.floor)
         if self.budget <= 0:
-            return self.floor
-        return max(self.floor, self.budget // max(len(self._keys), 1))
+            return floor
+        return max(floor, self.budget // active)
 
     def _stat(self, key):
         return self.stats.setdefault(key, [0, 0, 0.0])
@@ -1161,7 +1186,7 @@ class UserSlots:
 
 
 _user_slots = UserSlots(max(USER_MAX_INFLIGHT, 1), ENGINE_BUDGET,
-                        USER_MAX_QUEUE, USER_QUEUE_TIMEOUT)
+                        USER_MAX_QUEUE, USER_QUEUE_TIMEOUT, floor_tiers=USER_FLOOR_TIERS)
 # A per-netid cap for "<netid>.api" traffic, taken before the user's share and
 # recomputed from it on every check, so it follows the number of active users.
 # Script requests already running are never interrupted when it shrinks.
@@ -1181,8 +1206,9 @@ class KvBudget:
     in-flight request is always admitted.
     """
 
-    def __init__(self, mode, budget, floor, max_queue, timeout, tiers=(), window=0.0):
+    def __init__(self, mode, budget, floor, max_queue, timeout, tiers=(), window=0.0, floor_tiers=()):
         self.mode, self.budget, self.floor = mode, budget, floor
+        self.floor_tiers = list(floor_tiers)
         self.tiers, self.window = list(tiers), window
         self._seen = {}    # key -> monotonic time of its last request (for the active window)
         self.max_queue, self.timeout = max_queue, timeout
@@ -1214,7 +1240,11 @@ class KvBudget:
 
     def share(self, extra_key=None):
         active = max(self.active(extra_key), 1)
-        return max(self.floor, self.total(active) // active)
+        floor = self.floor
+        for n, f in self.floor_tiers:
+            if active >= n:
+                floor = f
+        return max(floor, self.total(active) // active)
 
     def _fits(self, ent, tokens, key):
         return ent["n"] == 0 or ent["held"] + tokens <= self.share(key)
@@ -1300,7 +1330,7 @@ class KvBudget:
 
 
 _kv_budget = KvBudget(KV_LIMIT, KV_BUDGET, KV_FLOOR, USER_MAX_QUEUE, USER_QUEUE_TIMEOUT,
-                      KV_TIERS, KV_ACTIVE_WINDOW)
+                      KV_TIERS, KV_ACTIVE_WINDOW, KV_FLOOR_TIERS)
 
 
 _B64 = rb"(?:[A-Za-z0-9+/=]|\\/){100,}"
@@ -2141,15 +2171,18 @@ async def on_startup(app):
                       + f" (active = request in the last {KV_ACTIVE_WINDOW:g}s)")
         else:
             budget = f"{KV_BUDGET:,} tokens shared by users with requests running"
-        log(f"kv budget: {KV_LIMIT}, {budget}, at least {KV_FLOOR:,} each; estimate = "
+        floor = (", ".join(f"{n}+ users: {f:,}" for n, f in KV_FLOOR_TIERS) if KV_FLOOR_TIERS
+                 else f"{KV_FLOOR:,}")
+        log(f"kv budget: {KV_LIMIT}, {budget}, at least {floor} each; estimate = "
             f"bytes/{KV_BYTES_PER_TOKEN:g} + {KV_IMAGE_TOKENS} per embedded image + reply {KV_REPLY_TOKENS}")
     else:
         log(f"kv budget: {KV_LIMIT}")
     if USER_MAX_INFLIGHT > 0:
         app["user_limit_logger"] = asyncio.create_task(user_limit_logger())
-        share = (f"budget {ENGINE_BUDGET} shared by active users, at least "
-                 f"{USER_MAX_INFLIGHT} each" if ENGINE_BUDGET > 0
-                 else f"fixed {USER_MAX_INFLIGHT} each")
+        least = (", ".join(f"{n}+ users: {m}" for n, m in USER_FLOOR_TIERS) if USER_FLOOR_TIERS
+                 else str(USER_MAX_INFLIGHT))
+        share = (f"budget {ENGINE_BUDGET} shared by active users, at least {least} each"
+                 if ENGINE_BUDGET > 0 else f"fixed {USER_MAX_INFLIGHT} each")
         log(f"per-user limit: {share}, queue {USER_MAX_QUEUE}, "
             f"wait {USER_QUEUE_TIMEOUT:g}s, exempt {sorted(USER_LIMIT_EXEMPT) or 'none'}")
     else:
