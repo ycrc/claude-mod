@@ -122,9 +122,10 @@ SERVED_MODEL_REFRESH = float(os.environ.get("PROXY_SERVED_MODEL_REFRESH", "60"))
 EFFORT_MAP = json.loads(os.environ.get("PROXY_EFFORT_MAP") or json.dumps({
     "none": "off", "minimal": "low", "low": "low", "medium": "medium",
     "high": "medium", "xhigh": "xhigh", "max": "xhigh"}))
-# Effort for the virtual "-think" model when the request names none, so that
-# "think harder" still means something once reasoning is on by default.
-# Empty: leave it to the template (whose own default is xhigh).
+# Minimum effort for the virtual "-think" model: a lower effort in the request
+# (or none) is raised to it, so "think harder" still means something once
+# reasoning is on by default and harnesses send their session's effort with
+# every request. Higher requested efforts are kept. Empty: no floor.
 THINK_EFFORT = os.environ.get("PROXY_THINK_EFFORT", "medium")
 # Treat a Claude Code /v1/messages request without `thinking` as thinking
 # off (see rewrite_request). Set 0 to leave such requests at the server default.
@@ -916,6 +917,45 @@ def rewrite_tool_references(payload):
     return n
 
 
+TEMPLATE_EFFORT_RANK = {"low": 0, "medium": 1, "xhigh": 2}
+
+
+def raise_effort(payload, floor):
+    """Make a "-think" request reason at least at `floor` (a template level).
+
+    Harnesses send their session's effort with every request, including a
+    subagent's request for the -think model (Claude Code sent "low" for the
+    deep-reasoning subagent in a low-effort session, 2026-12-02), so applying
+    the floor only when no effort was named left -think identical to the plain
+    model. Raises every effort field present after normalise_effort, sets the
+    template's own, and keeps thinking on: -think is a request for reasoning.
+    Returns True if anything changed."""
+    rank = TEMPLATE_EFFORT_RANK
+    if floor not in rank:
+        return False
+    changed = False
+    kw = payload.get("chat_template_kwargs")
+    if not isinstance(kw, dict):
+        kw = {}
+        payload["chat_template_kwargs"] = kw
+    holders = ((payload, "reasoning_effort"), (payload.get("reasoning"), "effort"),
+               (payload.get("output_config"), "effort"), (kw, "reasoning_effort"))
+    # One level for every field: the highest requested, but at least the floor.
+    level = max([floor] + [h[k] for h, k in holders if isinstance(h, dict) and h.get(k) in rank],
+                key=rank.get)
+    for holder, key in holders:
+        if isinstance(holder, dict) and holder.get(key) in rank and holder[key] != level:
+            holder[key] = level
+            changed = True
+    if kw.get("reasoning_effort") != level:
+        kw["reasoning_effort"] = level
+        changed = True
+    if kw.get("enable_thinking") is not True:
+        kw["enable_thinking"] = True
+        changed = True
+    return changed
+
+
 def rewrite_request(path, body, agent=None, penalty=0):
     """Apply request rewrites; return (body, model-to-account-under).
 
@@ -1001,9 +1041,8 @@ def rewrite_request(path, body, agent=None, penalty=0):
 
     eff_changed, effort_seen = normalise_effort(payload)
     changed = changed or eff_changed
-    if think_requested and THINK_EFFORT and not effort_seen:
-        payload["chat_template_kwargs"]["reasoning_effort"] = THINK_EFFORT
-        changed = True
+    if think_requested and THINK_EFFORT:
+        changed = raise_effort(payload, THINK_EFFORT) or changed
 
     # Codex multi-agent emits "agent_message" items into the Responses API
     # `input` array. That type is codex-internal and is not part of the
