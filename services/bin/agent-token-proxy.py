@@ -203,6 +203,24 @@ KV_BUDGET = int(os.environ.get("PROXY_KV_BUDGET", "3000000"))
 KV_FLOOR = int(os.environ.get("PROXY_KV_FLOOR", "1000000"))
 KV_BYTES_PER_TOKEN = float(os.environ.get("PROXY_KV_BYTES_PER_TOKEN", "3.5"))
 KV_REPLY_TOKENS = int(os.environ.get("PROXY_KV_REPLY_TOKENS", "4096"))
+# Tiered budget (2026-12-02): the total shrinks as more people use the model,
+# like the request-count budget, so heavy users get the whole cache when
+# alone but leave room for others' cached conversations otherwise. Format
+# "users:tokens,...", e.g. "1:3000000,2:2500000,3:2000000,5:1800000": with N
+# active users the largest tier <= N applies. Empty = flat KV_BUDGET.
+# A user counts as active while a request is running or queued, or for
+# KV_ACTIVE_WINDOW seconds after their last request -- so an interactive user
+# between turns (agent running a tool, person reading) keeps a claim on room
+# for their cached conversation instead of vanishing from the count.
+def _parse_tiers(text):
+    tiers = []
+    for part in (text or "").split(","):
+        if ":" in part:
+            n, t = part.split(":", 1)
+            tiers.append((int(n), int(t)))
+    return sorted(tiers)
+KV_TIERS = _parse_tiers(os.environ.get("PROXY_KV_TIERS", ""))
+KV_ACTIVE_WINDOW = float(os.environ.get("PROXY_KV_ACTIVE_WINDOW", "0"))
 # Embedded images (base64 in data: URIs or Anthropic "data" fields) are not
 # text: their bytes are left out of the estimate and each image counts as
 # KV_IMAGE_TOKENS instead (2026-11-29: counting image bytes as text overstated
@@ -1163,16 +1181,40 @@ class KvBudget:
     in-flight request is always admitted.
     """
 
-    def __init__(self, mode, budget, floor, max_queue, timeout):
+    def __init__(self, mode, budget, floor, max_queue, timeout, tiers=(), window=0.0):
         self.mode, self.budget, self.floor = mode, budget, floor
+        self.tiers, self.window = list(tiers), window
+        self._seen = {}    # key -> monotonic time of its last request (for the active window)
         self.max_queue, self.timeout = max_queue, timeout
         self._keys = {}    # key -> {"held": tokens, "n": requests, "queue": deque of (tokens, future)}
         # Since the last summary: key -> [requests, would-hold/held, max in-flight tokens, max wait]
         self.stats = {}
 
+    def active(self, extra_key=None):
+        """Keys with requests running or queued, or seen within the window."""
+        keys = set(self._keys)
+        if self.window > 0:
+            cutoff = time.monotonic() - self.window
+            for k, t in list(self._seen.items()):
+                if t >= cutoff:
+                    keys.add(k)
+                elif k not in self._keys:
+                    del self._seen[k]
+        if extra_key is not None:
+            keys.add(extra_key)
+        return len(keys)
+
+    def total(self, active):
+        """Budget for this many active users: the largest tier <= active, else flat."""
+        budget = self.budget
+        for n, t in self.tiers:
+            if active >= n:
+                budget = t
+        return budget
+
     def share(self, extra_key=None):
-        active = len(self._keys) + (1 if extra_key is not None and extra_key not in self._keys else 0)
-        return max(self.floor, self.budget // max(active, 1))
+        active = max(self.active(extra_key), 1)
+        return max(self.floor, self.total(active) // active)
 
     def _fits(self, ent, tokens, key):
         return ent["n"] == 0 or ent["held"] + tokens <= self.share(key)
@@ -1182,6 +1224,7 @@ class KvBudget:
 
     async def acquire(self, key, tokens):
         """Returns True if the request was (or, in log mode, would have been) held."""
+        self._seen[key] = time.monotonic()
         ent = self._keys.get(key)
         fits = ent is None or self._fits(ent, tokens, key)
         if ent is None:
@@ -1229,6 +1272,7 @@ class KvBudget:
         if ent is None:
             return
         ent["held"] -= tokens; ent["n"] -= 1
+        self._seen[key] = time.monotonic()
         self._drop_if_idle(key, ent)
         self._dispatch()
 
@@ -1255,7 +1299,8 @@ class KvBudget:
         return (ent["n"], ent["held"], len(ent["queue"])) if ent else (0, 0, 0)
 
 
-_kv_budget = KvBudget(KV_LIMIT, KV_BUDGET, KV_FLOOR, USER_MAX_QUEUE, USER_QUEUE_TIMEOUT)
+_kv_budget = KvBudget(KV_LIMIT, KV_BUDGET, KV_FLOOR, USER_MAX_QUEUE, USER_QUEUE_TIMEOUT,
+                      KV_TIERS, KV_ACTIVE_WINDOW)
 
 
 _B64 = rb"(?:[A-Za-z0-9+/=]|\\/){100,}"
@@ -1433,6 +1478,7 @@ async def user_limit_logger():
             log(f"user limit logger error: {exc!r}")
         if KV_LIMIT in ("log", "enforce"):
             try:
+                _kv_budget._dispatch()    # users leaving the active window free room for waiters
                 stats, _kv_budget.stats = _kv_budget.stats, {}
                 verb = "held" if KV_LIMIT == "enforce" else "would_hold"
                 for key, (n, over, peak, wait) in sorted(stats.items()):
@@ -1442,7 +1488,7 @@ async def user_limit_logger():
                     log(f"kv budget ({KV_LIMIT}): {key} requests={n} {verb}={over} "
                         f"peak_tokens={peak:,} max_wait={wait:.1f}s now running={running} "
                         f"tokens={held:,} waiting={waiting} share={_kv_budget.share():,} "
-                        f"active_users={len(_kv_budget._keys)}")
+                        f"active_users={_kv_budget.active()}")
             except Exception as exc:
                 log(f"kv budget logger error: {exc!r}")
 
@@ -2089,10 +2135,16 @@ async def on_startup(app):
             + ", ".join(f"{p}* from {a}" for a, p in sorted(AGENT_MODEL_PREFIXES.items())))
     if MODEL_ALIAS:
         app["served_model_watcher"] = asyncio.create_task(served_model_watcher())
-    log(f"kv budget: {KV_LIMIT}" + (f", {KV_BUDGET:,} tokens shared by active users, at least "
-        f"{KV_FLOOR:,} each; estimate = bytes/{KV_BYTES_PER_TOKEN:g} + {KV_IMAGE_TOKENS} per "
-        f"embedded image + reply {KV_REPLY_TOKENS}"
-        if KV_LIMIT in ("log", "enforce") else ""))
+    if KV_LIMIT in ("log", "enforce"):
+        if KV_TIERS:
+            budget = ("tiers " + ", ".join(f"{n}+ users: {t:,}" for n, t in KV_TIERS)
+                      + f" (active = request in the last {KV_ACTIVE_WINDOW:g}s)")
+        else:
+            budget = f"{KV_BUDGET:,} tokens shared by users with requests running"
+        log(f"kv budget: {KV_LIMIT}, {budget}, at least {KV_FLOOR:,} each; estimate = "
+            f"bytes/{KV_BYTES_PER_TOKEN:g} + {KV_IMAGE_TOKENS} per embedded image + reply {KV_REPLY_TOKENS}")
+    else:
+        log(f"kv budget: {KV_LIMIT}")
     if USER_MAX_INFLIGHT > 0:
         app["user_limit_logger"] = asyncio.create_task(user_limit_logger())
         share = (f"budget {ENGINE_BUDGET} shared by active users, at least "
