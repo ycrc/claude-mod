@@ -908,6 +908,15 @@ if [[ "$agent" == codex ]]; then
     else
         printf '\n[features]\ndaemon_auto_start = false\n' >> "$codex_user_config"
     fi
+    # Codex 0.166 sends tools that become available mid-session as
+    # "additional_tools" input items, which vLLM's Responses API rejects, failing
+    # the turn (2026-12-06). Keep incremental_tools off for existing users too
+    # (codex-config.toml only seeds new ones); [features] exists after the block above.
+    if grep -qE '^[[:space:]]*incremental_tools[[:space:]]*=' "$codex_user_config"; then
+        sed -i -E 's|^[[:space:]]*incremental_tools[[:space:]]*=.*$|incremental_tools = false|' "$codex_user_config"
+    else
+        sed -i -E '/^[[:space:]]*\[features\][[:space:]]*$/a incremental_tools = false' "$codex_user_config"
+    fi
     # Codex persists its own config.toml, so a user who has run Codex before keeps
     # whatever endpoint they were first given. If the inference service moves to a
     # different node, that stale value silently points them at a host that is no
