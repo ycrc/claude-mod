@@ -10,6 +10,13 @@ sandbox_mode = "danger-full-access"
 # becomes ready in the sandbox; keep it in-process (like --no-daemon).
 [features]
 daemon_auto_start = false
+# Codex 0.166 sends tools that become available mid-session (MCP/plugin tools
+# found by tool search) as "additional_tools" input items, which vLLM's
+# Responses API rejects ("Unsupported input item type: additional_tools"),
+# failing the turn (zz587, jl4369, 2026-12-06). Off: every tool definition is
+# sent up front instead (prefix-cached, so cheap). Same reasoning as Claude
+# Code's tool search being off. ("tool_search" itself is a removed flag in 0.166.)
+incremental_tools = false
 
 [model_providers.bouchet]
 name = "Bouchet Local"
