@@ -420,8 +420,9 @@ def fair_penalty(netid):
 # Workshop windows (2026-12). During a window, workshop accounts -- NetIDs
 # starting with one of WORKSHOP_PREFIXES (e.g. "ai_"), plus any listed in
 # WORKSHOP_USERS (instructors) -- come first:
-#   - workshop accounts: at least WORKSHOP_INFLIGHT requests each (the usual
-#     shrinking share applies above that), no fair-share penalty;
+#   - workshop accounts: exactly WORKSHOP_INFLIGHT requests each, whatever the
+#     usual shrinking share would give, no fair-share penalty, and no limit on
+#     the workshop group as a whole;
 #   - everyone else: at most WORKSHOP_OTHER_INFLIGHT requests each, at most
 #     WORKSHOP_OTHER_TOTAL running across all of them together (the rest wait
 #     here, then 429 after USER_QUEUE_TIMEOUT), and +WORKSHOP_OTHER_PRIORITY on
@@ -1355,7 +1356,7 @@ def _workshop_key_cap(key, cap):
     """Per-user cap during a workshop window (see WORKSHOP_WINDOWS)."""
     cls = workshop_class(key)
     if cls == "ws":
-        return max(cap, WORKSHOP_INFLIGHT)
+        return WORKSHOP_INFLIGHT     # exactly this many each; the group as a whole is not capped
     if cls == "other" and WORKSHOP_OTHER_INFLIGHT > 0:
         return min(cap, WORKSHOP_OTHER_INFLIGHT)
     return cap
@@ -2398,7 +2399,7 @@ async def on_startup(app):
     log("workshop windows: " + (", ".join(f"{a.astimezone():%Y-%m-%d %H:%M}-{b.astimezone():%H:%M %Z}"
                                           for a, b in WORKSHOP_WINDOWS)
         + f"; workshop accounts {','.join(WORKSHOP_PREFIXES) or '-'}* + {sorted(WORKSHOP_USERS) or '-'}"
-        f" at least {WORKSHOP_INFLIGHT} each; others {WORKSHOP_OTHER_INFLIGHT} each, "
+        f" {WORKSHOP_INFLIGHT} each (group uncapped); others {WORKSHOP_OTHER_INFLIGHT} each, "
         f"{WORKSHOP_OTHER_TOTAL} total, +{WORKSHOP_OTHER_PRIORITY} priority"
         if WORKSHOP_WINDOWS else "none"))
     log(f"script priority: {API_PRIORITY} (others 0)" if API_PRIORITY
