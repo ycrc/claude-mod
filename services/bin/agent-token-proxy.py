@@ -416,6 +416,60 @@ def fair_penalty(netid):
             pen = p
     return pen
 
+
+# Workshop windows (2026-12). During a window, workshop accounts -- NetIDs
+# starting with one of WORKSHOP_PREFIXES (e.g. "ai_"), plus any listed in
+# WORKSHOP_USERS (instructors) -- come first:
+#   - workshop accounts: at least WORKSHOP_INFLIGHT requests each (the usual
+#     shrinking share applies above that), no fair-share penalty;
+#   - everyone else: at most WORKSHOP_OTHER_INFLIGHT requests each, at most
+#     WORKSHOP_OTHER_TOTAL running across all of them together (the rest wait
+#     here, then 429 after USER_QUEUE_TIMEOUT), and +WORKSHOP_OTHER_PRIORITY on
+#     their vLLM priority (chat/completions/responses only; /v1/messages has
+#     no priority field, so Claude Code users are held back by the caps alone).
+# Requests already running are never interrupted; the window switches on and
+# off by itself, so the gateway is restarted only to change the settings.
+# WORKSHOP_WINDOWS = "start/end,..." in ISO 8601; a time without an offset is
+# the gateway's local time, e.g. "2026-12-10T13:00/2026-12-10T16:00".
+# Empty = off. Request log field "ws": "ws" or "other" while a window is on.
+def _parse_windows(text):
+    out = []
+    for part in (text or "").split(","):
+        if "/" not in part:
+            continue
+        a, b = (datetime.fromisoformat(x.strip()) for x in part.split("/", 1))
+        a, b = (x if x.tzinfo else x.astimezone() for x in (a, b))
+        if b > a:
+            out.append((a, b))
+    return out
+WORKSHOP_WINDOWS = _parse_windows(os.environ.get("PROXY_WORKSHOP_WINDOWS", ""))
+WORKSHOP_PREFIXES = tuple(
+    x.strip() for x in os.environ.get("PROXY_WORKSHOP_PREFIXES", "").split(",") if x.strip())
+WORKSHOP_USERS = frozenset(
+    x.strip() for x in os.environ.get("PROXY_WORKSHOP_USERS", "").split(",") if x.strip())
+WORKSHOP_INFLIGHT = int(os.environ.get("PROXY_WORKSHOP_INFLIGHT", "2"))
+WORKSHOP_OTHER_INFLIGHT = int(os.environ.get("PROXY_WORKSHOP_OTHER_INFLIGHT", "1"))
+WORKSHOP_OTHER_TOTAL = int(os.environ.get("PROXY_WORKSHOP_OTHER_TOTAL", "4"))
+WORKSHOP_OTHER_PRIORITY = int(os.environ.get("PROXY_WORKSHOP_OTHER_PRIORITY", "20"))
+
+
+def workshop_active(now=None):
+    if not WORKSHOP_WINDOWS or not (WORKSHOP_PREFIXES or WORKSHOP_USERS):
+        return False
+    now = now or datetime.now(timezone.utc)
+    return any(a <= now < b for a, b in WORKSHOP_WINDOWS)
+
+
+def is_workshop_user(netid):
+    return netid in WORKSHOP_USERS or (bool(WORKSHOP_PREFIXES) and netid.startswith(WORKSHOP_PREFIXES))
+
+
+def workshop_class(netid):
+    """None outside a window; "ws" for a workshop account, else "other"."""
+    if not workshop_active():
+        return None
+    return "ws" if is_workshop_user(netid) else "other"
+
 # Embedding model on a second vLLM (2026-11). Requests to EMBED_PATHS go to
 # EMBED_UPSTREAM; EMBED_ALIAS names it as MODEL_ALIAS names the chat model, so
 # the model can change without users editing scripts. Off unless
@@ -662,6 +716,8 @@ def note_request(netid, agent, model, path, status, prompt, completion, wait,
             rec["kvh"] = 1         # over the user's KV share: held (enforce) or would be (log)
     if kv and len(kv) > 2 and kv[2]:
         rec["fp"] = kv[2]          # fair-share priority penalty (applied in "on", recorded in "log")
+    if kv and len(kv) > 3 and kv[3]:
+        rec["ws"] = kv[3]          # during a workshop window: "ws" (workshop account) or "other"
     if where:
         rec["h"] = where[0]
         if where[1] is not None:
@@ -956,7 +1012,7 @@ def raise_effort(payload, floor):
     return changed
 
 
-def rewrite_request(path, body, agent=None, penalty=0):
+def rewrite_request(path, body, agent=None, penalty=0, extra_priority=0):
     """Apply request rewrites; return (body, model-to-account-under).
 
     Two rewrites happen here:
@@ -1023,7 +1079,8 @@ def rewrite_request(path, body, agent=None, penalty=0):
             pass
 
     if API_PRIORITY and path.startswith(PRIORITY_PATHS):
-        want = (API_PRIORITY if agent == API_AGENT else 0) + (penalty if FAIR_SHARE == "on" else 0)
+        want = ((API_PRIORITY if agent == API_AGENT else 0) + (penalty if FAIR_SHARE == "on" else 0)
+                + extra_priority)
         if payload.get("priority", 0) != want:
             payload["priority"] = want
             changed = True
@@ -1194,11 +1251,13 @@ class UserSlots:
     of users seen. Each key's waiters are served FIFO.
     """
 
-    def __init__(self, floor, budget, max_queue, timeout, cap_fn=None, floor_tiers=()):
+    def __init__(self, floor, budget, max_queue, timeout, cap_fn=None, floor_tiers=(),
+                 key_cap_fn=None):
         self.floor, self.budget = floor, budget
         self.floor_tiers = list(floor_tiers)
         self.max_queue, self.timeout = max_queue, timeout
         self.cap_fn = cap_fn   # overrides floor/budget when set
+        self.key_cap_fn = key_cap_fn   # (key, shared cap) -> this key's cap
         self._keys = {}    # key -> {"held": int, "queue": deque of futures}
         # Throttling since the last summary: key -> [queued, rejected, max wait]
         self.stats = {}
@@ -1212,6 +1271,15 @@ class UserSlots:
             return floor
         return max(floor, self.budget // active)
 
+    def key_cap(self, key):
+        cap = self.cap()
+        if self.key_cap_fn is not None:
+            try:
+                cap = self.key_cap_fn(key, cap)
+            except Exception:
+                pass     # a broken override must never block inference
+        return cap
+
     def _stat(self, key):
         return self.stats.setdefault(key, [0, 0, 0.0])
 
@@ -1219,7 +1287,7 @@ class UserSlots:
         ent = self._keys.get(key)
         if ent is None:
             ent = self._keys[key] = {"held": 0, "queue": collections.deque()}
-        if not ent["queue"] and ent["held"] < self.cap():
+        if not ent["queue"] and ent["held"] < self.key_cap(key):
             ent["held"] += 1
             return
         if len(ent["queue"]) >= self.max_queue:
@@ -1268,8 +1336,8 @@ class UserSlots:
             self._dispatch()    # one fewer active user: the others' share grows
 
     def _dispatch(self):
-        cap = self.cap()
-        for ent in list(self._keys.values()):
+        for key, ent in list(self._keys.items()):
+            cap = self.key_cap(key)
             q = ent["queue"]
             while q and ent["held"] < cap:
                 fut = q.popleft()
@@ -1283,8 +1351,27 @@ class UserSlots:
         return (ent["held"], len(ent["queue"])) if ent else (0, 0)
 
 
+def _workshop_key_cap(key, cap):
+    """Per-user cap during a workshop window (see WORKSHOP_WINDOWS)."""
+    cls = workshop_class(key)
+    if cls == "ws":
+        return max(cap, WORKSHOP_INFLIGHT)
+    if cls == "other" and WORKSHOP_OTHER_INFLIGHT > 0:
+        return min(cap, WORKSHOP_OTHER_INFLIGHT)
+    return cap
+
+
 _user_slots = UserSlots(max(USER_MAX_INFLIGHT, 1), ENGINE_BUDGET,
-                        USER_MAX_QUEUE, USER_QUEUE_TIMEOUT, floor_tiers=USER_FLOOR_TIERS)
+                        USER_MAX_QUEUE, USER_QUEUE_TIMEOUT, floor_tiers=USER_FLOOR_TIERS,
+                        key_cap_fn=_workshop_key_cap)
+# During a workshop window, everyone who is not a workshop account shares
+# WORKSHOP_OTHER_TOTAL running requests (one key, FIFO); outside it, no limit.
+_other_slots = UserSlots(1, 0, 100000, USER_QUEUE_TIMEOUT,
+                         cap_fn=lambda: (WORKSHOP_OTHER_TOTAL
+                                         if workshop_active() and WORKSHOP_OTHER_TOTAL > 0
+                                         else 10 ** 9))
+OTHERS_KEY = "workshop-others"
+_workshop_was_on = False
 # A per-netid cap for "<netid>.api" traffic, taken before the user's share and
 # recomputed from it on every check, so it follows the number of active users.
 # Script requests already running are never interrupted when it shrinks.
@@ -1467,7 +1554,14 @@ def limit_key(netid, remote):
 
 def busy_response(path, reason, slots=None):
     slots = slots or _user_slots
-    if slots is _kv_budget:
+    if slots is _other_slots:
+        end = max((b for a, b in WORKSHOP_WINDOWS if a <= datetime.now(timezone.utc) < b),
+                  default=None)
+        until = f" until {end.astimezone():%H:%M}" if end else ""
+        msg = ("The shared model is reserved for a workshop" + until + "; other users "
+               f"share {slots.cap()} requests at a time and this one waited "
+               f"too long ({reason}). Please retry shortly.")
+    elif slots is _kv_budget:
         msg = (f"This user's requests are already using their share of the shared "
                f"model's memory ({reason}). Long requests run fewer at a time while "
                "other people are using the model; please retry shortly.")
@@ -1601,9 +1695,28 @@ async def user_limit_logger():
                 held, waiting = _user_slots.snapshot(key)
                 log(f"user limit: {key} queued={queued} rejected={rejected} "
                     f"max_wait={wait:.1f}s now in_flight={held} waiting={waiting} "
-                    f"cap={_user_slots.cap()} active_users={len(_user_slots._keys)}")
+                    f"cap={_user_slots.key_cap(key)} active_users={len(_user_slots._keys)}")
         except Exception as exc:
             log(f"user limit logger error: {exc!r}")
+        if WORKSHOP_WINDOWS:
+            try:
+                global _workshop_was_on
+                on = workshop_active()
+                if on != _workshop_was_on:
+                    log("workshop window " + ("ON: " + ",".join(WORKSHOP_PREFIXES) + " first, others "
+                        f"{WORKSHOP_OTHER_INFLIGHT} each / {WORKSHOP_OTHER_TOTAL} total / "
+                        f"+{WORKSHOP_OTHER_PRIORITY} priority" if on else "OFF"))
+                    _workshop_was_on = on
+                # Caps change when a window opens or closes: serve anyone now allowed.
+                _user_slots._dispatch()
+                _other_slots._dispatch()
+                stats, _other_slots.stats = _other_slots.stats, {}
+                for key, (queued, rejected, wait) in stats.items():
+                    held, waiting = _other_slots.snapshot(key)
+                    log(f"workshop others: queued={queued} rejected={rejected} max_wait={wait:.1f}s "
+                        f"now running={held} waiting={waiting} cap={_other_slots.cap()}")
+            except Exception as exc:
+                log(f"workshop logger error: {exc!r}")
         if KV_LIMIT in ("log", "enforce"):
             try:
                 _kv_budget._dispatch()    # users leaving the active window free room for waiters
@@ -2010,6 +2123,7 @@ async def handle(request: web.Request):
         except UserBusy as exc:
             note_busy(request, netid, agent)
             return busy_response(request.rel_url.path, str(exc), _api_slots)
+    other = False
     try:
         try:
             await _user_slots.acquire(key)
@@ -2017,6 +2131,19 @@ async def handle(request: web.Request):
             note_busy(request, netid, agent)
             return busy_response(request.rel_url.path, str(exc))
         try:
+            # Workshop window: non-workshop users also share a small pool,
+            # taken after their own slot so a user's queued requests never hold it.
+            try:
+                is_other = workshop_class(netid if netid != "unattributed" else key) == "other"
+            except Exception:
+                is_other = False
+            if is_other:
+                try:
+                    await _other_slots.acquire(OTHERS_KEY)
+                    other = True
+                except UserBusy as exc:
+                    note_busy(request, netid, agent)
+                    return busy_response(request.rel_url.path, str(exc), _other_slots)
             if KV_LIMIT not in ("log", "enforce"):
                 return await proxy(request)
             try:
@@ -2044,6 +2171,8 @@ async def handle(request: web.Request):
     finally:
         if api_key is not None:
             _api_slots.release(api_key)
+        if other:
+            _other_slots.release(OTHERS_KEY)
 
 
 async def proxy(request: web.Request):
@@ -2073,8 +2202,11 @@ async def proxy(request: web.Request):
         else:
             if MODEL_ALIAS and _served_model is None:
                 await refresh_served_model()
-            request["fair_pen"] = fair_penalty(netid) if netid != "unattributed" else 0
-            body, model = rewrite_request(path, body, agent, request["fair_pen"])
+            ws = request["ws"] = workshop_class(netid)
+            request["fair_pen"] = (fair_penalty(netid) if netid != "unattributed" and ws != "ws"
+                                   else 0)
+            body, model = rewrite_request(path, body, agent, request["fair_pen"],
+                                          WORKSHOP_OTHER_PRIORITY if ws == "other" else 0)
     elif request.method not in ("GET", "HEAD", "OPTIONS"):
         body = await request.read()
 
@@ -2217,7 +2349,8 @@ async def proxy(request: web.Request):
             fair_record(netid, duration)
         if REQUEST_LOG_DIR:
             asyncio.create_task(note_request_later(
-                request.remote, (request.get("kv_est"), request.get("kv_hold"), request.get("fair_pen")),
+                request.remote, (request.get("kv_est"), request.get("kv_hold"), request.get("fair_pen"),
+                                 request.get("ws")),
                 netid, agent, model, path, upstream.status, p, c,
                 wait, ttft, duration, hit_limit, False))
         if hit_limit:
@@ -2262,6 +2395,12 @@ async def on_startup(app):
     log(f"fair share: {FAIR_SHARE}" + (f", half-life {FAIR_HALF_LIFE:g}s, penalties "
         + ", ".join(f"+{p} from {t:g} request-s" for t, p in FAIR_TIERS)
         + " (within each class; /v1/messages unaffected)" if FAIR_SHARE in ("log", "on") else ""))
+    log("workshop windows: " + (", ".join(f"{a.astimezone():%Y-%m-%d %H:%M}-{b.astimezone():%H:%M %Z}"
+                                          for a, b in WORKSHOP_WINDOWS)
+        + f"; workshop accounts {','.join(WORKSHOP_PREFIXES) or '-'}* + {sorted(WORKSHOP_USERS) or '-'}"
+        f" at least {WORKSHOP_INFLIGHT} each; others {WORKSHOP_OTHER_INFLIGHT} each, "
+        f"{WORKSHOP_OTHER_TOTAL} total, +{WORKSHOP_OTHER_PRIORITY} priority"
+        if WORKSHOP_WINDOWS else "none"))
     log(f"script priority: {API_PRIORITY} (others 0)" if API_PRIORITY
         else "script priority: off (vLLM needs --scheduling-policy priority first)")
     if MODEL_ALIAS and AGENT_MODEL_PREFIXES:
