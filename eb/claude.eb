@@ -8,8 +8,11 @@ description = """Claude Code packaged in an Apptainer container for cluster use.
 
 toolchain = SYSTEM
 
-# Place all files in the EasyBuild source directory. The Binary easyblock
-# copies them into %(installdir)s without extracting them.
+
+source_urls = [
+    'https://github.com/ycrc/claude-mod/releases/download/v%(version)s/',
+]
+
 sources = [
     'claude-mod.sif',
     'claude-wrapper.sh',
