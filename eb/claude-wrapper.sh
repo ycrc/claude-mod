@@ -6,7 +6,8 @@
 # Claude sees only the directory it was started from, administrator-chosen
 # paths, and directories the user names with --bind; sensitive environment
 # variables are removed first; and it cannot run on a login node. With
-# --local-model, Claude uses a model hosted by YCRC instead of Anthropic's.
+# --local-model, Claude would use a model hosted by YCRC instead of Anthropic's;
+# that option is currently disabled (local_mode_enabled below).
 # Full policy: docs/claude-wrapper.md.
 #
 # Launch sequence:
@@ -14,7 +15,7 @@
 #   2. Check required environment variables.
 #   3. Login-node protection.
 #   4. Environment scrubbing.
-#   5. Local mode, if requested: conf, arguments, cluster, credential.
+#   5. Local mode, if requested (disabled): conf, arguments, cluster, credential.
 #   6. Claude state directories.
 #   7. Admin binds (claude-bind.conf).
 #   8. Container PATH (claude-path.conf).
@@ -24,7 +25,7 @@
 #  12. User binds (--bind).
 #  13. GPU support.
 #  14. Bind ordering.
-#  15. Local model service check and session options, if requested.
+#  15. Local model service check and session options, if requested (disabled).
 #  16. Launch.
 #
 # Files read, all beside this script:
@@ -66,6 +67,11 @@ local_config="${launcher_dir}/claude-local-model.conf"
 # are checked once the local model conf is loaded.
 # Sets: show_help, launch_mode, user_bind_specs, requested_models,
 # requested_efforts, fallback_model_given, settings_given, claude_args.
+
+# Local model mode is built but not yet offered: while false, --local-model is
+# passed to Claude like any other argument. See "Local model mode" in the docs.
+local_mode_enabled=false
+
 show_help=false
 launch_mode=default
 user_bind_specs=()
@@ -84,11 +90,18 @@ while (( $# > 0 )); do
             show_help=true
             ;;
         --local-model)
-            launch_mode=local
+            if [[ "$local_mode_enabled" == true ]]; then
+                launch_mode=local
+            else
+                claude_args+=("$1")
+            fi
             ;;
         --local-model=*)
             # Reserved for choosing among several local models later.
-            die "--local-model takes no value."
+            if [[ "$local_mode_enabled" == true ]]; then
+                die "--local-model takes no value."
+            fi
+            claude_args+=("$1")
             ;;
         --model|--model=*|--effort|--effort=*|--fallback-model|--fallback-model=*|--settings|--settings=*)
             option_name="${1%%=*}"

@@ -1,9 +1,11 @@
+# Shared YCRC Instructions
+
+@/apps/services/agent-mgmt/etc/claude-code/CLAUDE.md
+
 # Execution environment
 
-You are running inside an Apptainer container on a compute node of a Yale Center for
-Research Computing (YCRC) HPC cluster. The container was launched by the `claude`
-module, not by the user directly. This file describes the constraints that follow from
-that, so you do not waste turns rediscovering them.
+You are running inside an Apptainer container. The container was launched by the `claude`
+module. This file describes the constraints that follow from that.
 
 The user is a researcher working on scientific code and data. They are usually not a
 systems administrator and cannot change anything described below.
@@ -102,6 +104,7 @@ with the user before any outbound transfer, before uploading to any host, and be
 pushing to a remote you did not clone from.
 
 ## Shell commands
+
 - Never chain multiple `cd` commands in a single Bash call.
 - Prefer absolute paths over `cd`. Use tool flags instead of changing
   directories, e.g. `git -C <path>`, `npm --prefix <path>`, `make -C <path>`.

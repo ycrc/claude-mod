@@ -12,6 +12,9 @@ MODEL=ycrc-local
 GATEWAY=http://a1127u31n01.mghpcc.ycrc.yale.edu:8008
 
 setup() {
+    if ! local_mode_enabled; then
+        skip "local model mode is disabled (local_mode_enabled=false)"
+    fi
     harness_setup
     LOCAL_CONF="${INSTALL_DIR}/claude-local-model.conf"
     cp -- "${WRAPPER_DIR}/claude-local-model.conf" "$LOCAL_CONF"

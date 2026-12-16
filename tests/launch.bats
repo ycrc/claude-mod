@@ -400,6 +400,23 @@ load 'test_helper/harness'
     assert_claude_args -p "hello world" "" -- --resume
 }
 
+@test "launch: --local-model is passed to Claude while local mode is disabled" {
+    if local_mode_enabled; then
+        skip "local model mode is enabled"
+    fi
+    local option
+    for option in --local-model --local-model=x; do
+        run_wrapper "$option"
+        assert_success
+        assert_claude_args "$option"
+        refute_argv_contains ANTHROPIC_
+        refute_output --partial "Local model"
+        if curl_was_called; then
+            fail "$option checked the local model service"
+        fi
+    done
+}
+
 @test "launch: --nv is present exactly when NVIDIA devices exist" {
     run_wrapper
     assert_success

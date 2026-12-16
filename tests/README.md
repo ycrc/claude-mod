@@ -14,7 +14,7 @@ in for the local model service; `STUB_SERVICE` selects its answer (`ok`,
 | `functions.bats` | Unit tests for the functions file. |
 | `help.bats` | `claude --ycrc-help`. |
 | `user_binds.bats` | `claude --bind`. |
-| `local_model.bats` | `claude --local-model`, with the shipped `claude-local-model.conf`. |
+| `local_model.bats` | `claude --local-model`, with the shipped `claude-local-model.conf`. Skipped while `local_mode_enabled=false` in the wrapper. |
 | `test_helper/harness.bash` | Sandbox, stubs, `run_wrapper`, parsers and bind/argument checks. |
 
 ## Requirements

@@ -298,16 +298,6 @@ Module options (all other options are passed to Claude; see claude --help):
                        Also -B DIR. Hidden, system, excluded and home
                        directories are refused.
                        Example: claude --bind=/path/to/lab/shared-data
-  --local-model        Use the local model, hosted by YCRC at Yale, instead of
-                       Anthropic's: this session's prompts and code are not
-                       sent to Anthropic. Bouchet only. Effort can be low,
-                       medium or xhigh (/effort); high, the default, runs as
-                       medium. Sessions, settings and memory are shared with
-                       normal Claude, so continuing a local session without
-                       this option sends it to Anthropic. Token counts (not
-                       prompts) are recorded per netid. Auto mode works; the
-                       local model judges which commands are safe. See
-                       "Local model mode" in the docs.
   --ycrc-help          Show this help.
 
 Documentation: https://docs.ycrc.yale.edu/ai/commercial-coding-agents/#using-the-claude-module

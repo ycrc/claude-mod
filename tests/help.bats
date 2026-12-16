@@ -10,6 +10,7 @@ load 'test_helper/harness'
     assert_success
     assert_output --partial "claude-mod"
     assert_output --partial "--ycrc-help"
+    refute_output --partial "local-model"
     assert_output --partial "https://docs.ycrc.yale.edu/ai/commercial-coding-agents/#using-the-claude-module"
     refute_apptainer_called
 }

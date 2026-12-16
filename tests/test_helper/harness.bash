@@ -186,6 +186,11 @@ curl_was_called() {
     [[ -f "${STUB_LOG_DIR}/curl.argv" ]]
 }
 
+# True if the wrapper under test has local model mode turned on.
+local_mode_enabled() {
+    grep -q '^local_mode_enabled=true' "${WRAPPER_DIR}/claude-wrapper.sh"
+}
+
 # Load the recorded apptainer argv into APPTAINER_ARGV.
 load_apptainer_argv() {
     APPTAINER_ARGV=()

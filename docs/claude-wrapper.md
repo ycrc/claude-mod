@@ -18,7 +18,7 @@ The wrapper is responsible for:
 - removing configured sensitive environment variables before launch;
 - preserving selected Claude state;
 - running Claude against a model hosted by YCRC instead of Anthropic's, with
-  `claude --local-model`;
+  `claude --local-model` (currently disabled; see "Local model mode");
 - printing module usage with `claude --ycrc-help`; and
 - forwarding all other command-line arguments to the container runscript.
 
@@ -77,7 +77,8 @@ The wrapper performs these operations in order:
 1. Enables `set -euo pipefail`, locates the image, configuration files and
    functions file, and sources the functions file.
 2. Takes the module's own options out of the arguments (`--ycrc-help`,
-   `--bind`, `-B`, `--local-model`); everything else is kept for Claude.
+   `--bind`, `-B`, and `--local-model` when enabled); everything else is kept
+   for Claude.
    `--model`, `--fallback-model` and `--settings` stay in Claude's arguments
    but are noted for local mode. Scanning stops at `--`.
 3. **Help:** with `--ycrc-help`, prints module usage and exits before any
@@ -85,7 +86,7 @@ The wrapper performs these operations in order:
 4. Requires `HOME` and `CLUSTER`.
 5. **Login-node protection.**
 6. **Environment scrubbing** (`claude-env.conf`).
-7. **Local mode** (only with `--local-model`): loads and checks
+7. **Local mode** (only with `--local-model`; currently disabled): loads and checks
    `claude-local-model.conf`, applies the local-mode argument rules, checks the
    cluster and `curl`, removes inherited provider settings, and exports the
    user-scoped credential.
@@ -101,7 +102,7 @@ The wrapper performs these operations in order:
 14. **User binds** (`--bind`).
 15. **GPU support.**
 16. **Bind ordering.**
-17. **Local session** (only with `--local-model`): checks that the
+17. **Local session** (only with `--local-model`; currently disabled): checks that the
     local model service is up, then adds the session's environment, Claude
     options and banner.
 18. **Launch** with `apptainer run`.
@@ -445,6 +446,11 @@ Each directory is checked in this order; the first matching outcome applies.
   `Binding read-only: /nfs/roberts/project/pi_example/shared`.
 
 ## Local model mode
+
+> **Not yet enabled.** The code ships, but `local_mode_enabled=false` in
+> `claude-wrapper.sh` turns the option off: `--local-model` is passed to Claude,
+> which rejects it as an unknown option, and it is left out of `--ycrc-help` and
+> the module load message. `tests/local_model.bats` is skipped while it is off.
 
 `claude --local-model` runs Claude Code against a model hosted by YCRC, *the
 local model*, instead of Anthropic's. "Local" means hosted by YCRC on a shared
