@@ -1,14 +1,9 @@
-# Shared YCRC Instructions
-
-@/apps/services/agent-mgmt/etc/claude-code/CLAUDE.md
-
 # Execution environment
 
 You are running inside an Apptainer container. The container was launched by the `claude`
 module. This file describes the constraints that follow from that.
 
-The user is a researcher working on scientific code and data. They are usually not a
-systems administrator and cannot change anything described below.
+The user is usually a researcher working on scientific code and data and not an administrator, so they cannot change anything described below.
 
 ## The filesystem is deliberately incomplete
 
