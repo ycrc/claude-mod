@@ -10,6 +10,7 @@ load 'test_helper/harness'
     assert_success
     assert_output --partial "claude-mod"
     assert_output --partial "--ycrc-help"
+    assert_output --partial "--append-system-prompt-file are not available"
     refute_output --partial "local-model"
     assert_output --partial "https://docs.ycrc.yale.edu/ai/commercial-coding-agents/#using-the-claude-module"
     refute_apptainer_called
@@ -55,4 +56,11 @@ load 'test_helper/harness'
     run_wrapper -- --ycrc-help
     assert_success
     assert_claude_args -- --ycrc-help
+}
+
+@test "help: is printed even with an append option that would be refused" {
+    run_wrapper --append-system-prompt x --ycrc-help
+    assert_success
+    assert_output --partial "claude-mod"
+    refute_apptainer_called
 }

@@ -238,6 +238,42 @@ collect_allowed_roots() {
     done
 }
 
+# --- System prompt ------------------------------------------------------------
+
+# prepare_system_prompt: load claude-prompt.conf and check its file. An empty
+# system_prompt_file disables it. A missing or unreadable file is skipped with
+# a warning, since Claude stops on a file it cannot read. The file's directory
+# must be inside an admin bind, so the same path exists in the container.
+# Reads: prompt_config, configured_bind_paths, configured_bind_roots.
+# Sets: system_prompt_file, prompt_opts.
+prepare_system_prompt() {
+    local directory resolved
+    prompt_opts=()
+    if [[ ! -r "$prompt_config" ]]; then
+        die "system prompt configuration not found or not readable: $prompt_config"
+    fi
+    unset system_prompt_file
+    # shellcheck source=/dev/null
+    source "$prompt_config"
+    system_prompt_file="${system_prompt_file:-}"
+    [[ -n "$system_prompt_file" ]] || return 0
+
+    if [[ "$system_prompt_file" != /?* || "$system_prompt_file" == */ ]]; then
+        die "$prompt_config: system_prompt_file must be an absolute file path: $system_prompt_file"
+    fi
+    if [[ ! -f "$system_prompt_file" || ! -r "$system_prompt_file" ]]; then
+        warn "system prompt file not found or not readable, skipped: $system_prompt_file"
+        return 0
+    fi
+    directory="${system_prompt_file%/*}"
+    directory="${directory:-/}"
+    resolved="$(resolve_directory "$directory" "system prompt file directory")" || exit 1
+    if ! is_within_configured_bind "$directory" "$resolved"; then
+        die "system prompt file is not covered by a configured bind: $system_prompt_file"
+    fi
+    prompt_opts=(--append-system-prompt-file "$system_prompt_file")
+}
+
 # --- Module options and help --------------------------------------------------
 
 # add_user_bind_specs LIST: split a comma-separated --bind value into specs of
@@ -299,6 +335,11 @@ Module options (all other options are passed to Claude; see claude --help):
                        directories are refused.
                        Example: claude --bind=/path/to/lab/shared-data
   --ycrc-help          Show this help.
+
+Instructions:
+  YCRC adds cluster instructions to Claude's system prompt, so
+  --append-system-prompt and --append-system-prompt-file are not available.
+  Put your own instructions in a CLAUDE.md file instead.
 
 Documentation: https://docs.ycrc.yale.edu/ai/commercial-coding-agents/#using-the-claude-module
 EOF

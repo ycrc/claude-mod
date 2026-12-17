@@ -296,6 +296,108 @@ load 'test_helper/harness'
     assert_equal "$(apptainer_env_opts)" ""
 }
 
+# --- System prompt ------------------------------------------------------------
+
+# use_prompt_file: a covered instruction file, set as system_prompt_file.
+use_prompt_file() {
+    PROMPT_FILE="${TEST_HOME}/agent/CLAUDE.md"
+    mkdir -p "${TEST_HOME}/agent"
+    echo "cluster instructions" > "$PROMPT_FILE"
+    set_conf bind 'binds=("$HOME/agent:ro")'
+    set_conf prompt 'system_prompt_file="$HOME/agent/CLAUDE.md"'
+}
+
+@test "prompt: a covered file is passed before --add-dir and the user's args" {
+    use_prompt_file
+    mkdir -p "${SANDBOX}/data"
+    run_wrapper --bind="${SANDBOX}/data" -p hi
+    assert_success
+    assert_claude_args --append-system-prompt-file "$PROMPT_FILE" "--add-dir=${SANDBOX}/data" -p hi
+}
+
+@test "prompt: an empty system_prompt_file passes no append option" {
+    run_wrapper -p hi
+    assert_success
+    assert_claude_args -p hi
+}
+
+@test "prompt: a missing file is skipped with a warning" {
+    set_conf prompt 'system_prompt_file="$HOME/agent/CLAUDE.md"'
+    run_wrapper -p hi
+    assert_success
+    assert_output --partial "system prompt file not found or not readable, skipped"
+    assert_claude_args -p hi
+}
+
+@test "prompt: a file outside every configured bind is rejected" {
+    use_prompt_file
+    set_conf bind "binds=()"
+    run_wrapper
+    assert_failure
+    assert_output --partial "system prompt file is not covered by a configured bind"
+    refute_apptainer_called
+}
+
+@test "prompt: a relative path is rejected" {
+    set_conf prompt 'system_prompt_file="agent/CLAUDE.md"'
+    run_wrapper
+    assert_failure
+    assert_output --partial "system_prompt_file must be an absolute file path"
+    refute_apptainer_called
+}
+
+@test "prompt: a missing configuration is an error" {
+    rm -f -- "${INSTALL_DIR}/claude-prompt.conf"
+    run_wrapper
+    assert_failure
+    assert_output --partial "system prompt configuration not found or not readable"
+    refute_apptainer_called
+}
+
+@test "prompt: the user's append options are refused while the file is in use" {
+    use_prompt_file
+    local -a case_args
+    local spec
+    for spec in "--append-system-prompt text" "--append-system-prompt=text" \
+                "--append-system-prompt-file ${PROMPT_FILE}" "--append-system-prompt-file=${PROMPT_FILE}"; do
+        read -r -a case_args <<< "$spec"
+        run_wrapper "${case_args[@]}"
+        assert_failure
+        assert_output --partial "The YCRC claude module uses --append-system-prompt-file."
+        assert_output --partial "use another method such as CLAUDE.md"
+        assert_output --partial "contact YCRC help"
+        refute_apptainer_called
+    done
+}
+
+@test "prompt: the user's append options pass through when no file is in use" {
+    local -a case_args
+    local spec
+    for spec in "--append-system-prompt text" "--append-system-prompt=text" \
+                "--append-system-prompt-file /x" "--append-system-prompt-file=/x"; do
+        read -r -a case_args <<< "$spec"
+        run_wrapper "${case_args[@]}"
+        assert_success
+        assert_claude_args "${case_args[@]}"
+    done
+}
+
+@test "prompt: an append option after -- is passed through" {
+    use_prompt_file
+    run_wrapper -p hi -- --append-system-prompt x
+    assert_success
+    assert_claude_args --append-system-prompt-file "$PROMPT_FILE" -p hi -- --append-system-prompt x
+}
+
+@test "prompt: the shipped conf names the agent-mgmt file under the /apps bind" {
+    use_shipped_configs
+    grep -qx 'system_prompt_file="/apps/services/agent-mgmt/etc/claude-code/CLAUDE.md"' \
+        "${INSTALL_DIR}/claude-prompt.conf" ||
+        fail "claude-prompt.conf does not name the agent-mgmt file"
+    grep -qx '    "/apps:ro"' "${INSTALL_DIR}/claude-bind.conf" ||
+        fail "claude-bind.conf does not bind /apps read-only"
+}
+
 # --- Exclusions ---------------------------------------------------------------
 
 @test "exclude: a missing excluded path gives a warning" {

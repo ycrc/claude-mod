@@ -17,6 +17,7 @@ The wrapper is responsible for:
 - applying read-only or read-write permissions to binds;
 - removing configured sensitive environment variables before launch;
 - preserving selected Claude state;
+- appending YCRC's cluster instructions to Claude's system prompt;
 - running Claude against a model hosted by YCRC instead of Anthropic's, with
   `claude --local-model` (currently disabled; see "Local model mode");
 - printing module usage with `claude --ycrc-help`; and
@@ -37,6 +38,7 @@ claude-wrapper.sh            # Source wrapper retained for inspection
 claude-wrapper-functions.sh  # Shared helpers and longer steps, sourced by the wrapper
 claude-bind.conf             # Directories to bind and their permissions
 claude-path.conf             # Bound tool directories to prepend to container PATH
+claude-prompt.conf           # File appended to Claude's system prompt
 claude-exclude.conf          # Directories forbidden as working directories
 claude-env.conf              # Sensitive environment-variable name patterns
 claude-local-model.conf      # Local model service (read only with --local-model)
@@ -52,8 +54,8 @@ block whose label matches a heading in this document (for example "User binds"),
 so code and documentation can be searched for each other. Most steps are written
 inline. `claude-wrapper-functions.sh` holds only the helpers used in more than
 one place (path checks, config loading, bind queueing) and the longer steps that
-would clutter the sequence (user binds, allowed storage roots, bind ordering,
-the help text, and local mode). Sourcing it defines functions and has no
+would clutter the sequence (system prompt, user binds, allowed storage roots,
+bind ordering, the help text, and local mode). Sourcing it defines functions and has no
 other effect.
 
 ## Runtime requirements
@@ -80,7 +82,9 @@ The wrapper performs these operations in order:
    `--bind`, `-B`, and `--local-model` when enabled); everything else is kept
    for Claude.
    `--model`, `--fallback-model` and `--settings` stay in Claude's arguments
-   but are noted for local mode. Scanning stops at `--`.
+   but are noted for local mode; `--append-system-prompt` and
+   `--append-system-prompt-file` are noted for "System prompt". Scanning stops
+   at `--`.
 3. **Help:** with `--ycrc-help`, prints module usage and exits before any
    other check.
 4. Requires `HOME` and `CLUSTER`.
@@ -93,19 +97,20 @@ The wrapper performs these operations in order:
 8. **Claude state:** creates `$HOME/.claude` and `$HOME/.local/share/claude`.
 9. **Admin binds** (`claude-bind.conf`).
 10. **Container PATH** (`claude-path.conf`).
-11. **Exclusions** (`claude-exclude.conf`).
-12. **Working-directory policy:** selects storage bases from `CLUSTER`,
+11. **System prompt** (`claude-prompt.conf`).
+12. **Exclusions** (`claude-exclude.conf`).
+13. **Working-directory policy:** selects storage bases from `CLUSTER`,
     resolves the invocation directory, and enforces the bind, exclusion,
     allowed-root, hidden-directory, and permission checks.
-13. Verifies that Apptainer and the SIF are available, and queues the
+14. Verifies that Apptainer and the SIF are available, and queues the
     working-directory bind and the optional `~/.claude.json` bind.
-14. **User binds** (`--bind`).
-15. **GPU support.**
-16. **Bind ordering.**
-17. **Local session** (only with `--local-model`; currently disabled): checks that the
+15. **User binds** (`--bind`).
+16. **GPU support.**
+17. **Bind ordering.**
+18. **Local session** (only with `--local-model`; currently disabled): checks that the
     local model service is up, then adds the session's environment, Claude
     options and banner.
-18. **Launch** with `apptainer run`.
+19. **Launch** with `apptainer run`.
 
 Any failed policy or validation check exits before Apptainer is started.
 Errors and warnings are written to stderr.
@@ -114,7 +119,9 @@ Errors and warnings are written to stderr.
 
 `claude --ycrc-help` prints a summary of the module, where Claude can be
 started (including the current cluster's storage bases when `CLUSTER` is set),
-the module's options, and a link to the YCRC documentation. It runs before
+the module's options, a note that `--append-system-prompt` and
+`--append-system-prompt-file` are not available (see "System prompt"), and a
+link to the YCRC documentation. It runs before
 every other check, so it works on login nodes, without `CLUSTER`, and from any
 directory. After `--`, `--ycrc-help` is passed to Claude unchanged.
 `claude --help` is Claude's own help.
@@ -325,6 +332,50 @@ preserving order. Accepted entries are joined with `:` and passed as:
 
 A PATH entry does not create a bind mount by itself; its installation prefix
 must also be present in `claude-bind.conf`.
+
+## System prompt
+
+`claude-prompt.conf` names a file of cluster-wide instructions that is
+appended to Claude's system prompt in every session:
+
+```bash
+system_prompt_file="/apps/services/agent-mgmt/etc/claude-code/CLAUDE.md"
+```
+
+The wrapper passes it as `--append-system-prompt-file <file>`, before
+`--add-dir` and the user's arguments. Claude reads the file inside the
+container, so it must be at or beneath a directory configured in
+`claude-bind.conf` (here `/apps`, read-only), where it has the same path.
+
+- An empty `system_prompt_file` disables the step.
+- The value must be an absolute file path. A file outside every configured
+  bind is a configuration error.
+- A missing or unreadable file is skipped with a warning, because Claude would
+  stop on it. The session then starts without the instructions.
+
+Importing the file with `@...` from the image's `/etc/claude-code/CLAUDE.md`
+would show an external-import approval dialog at every launch, which is why the
+launcher passes it instead.
+
+**User append options.** Claude keeps only the last append option it is given,
+so a user's `--append-system-prompt` or `--append-system-prompt-file` would
+silently replace the cluster instructions. While the file is in use the wrapper
+refuses both options, in either the `--option VALUE` or `--option=VALUE` form:
+
+```text
+Error: The YCRC claude module uses --append-system-prompt-file. Please use another method such as CLAUDE.md to supply instructions.
+If this is an issue please contact YCRC help (research.computing@yale.edu).
+```
+
+When no file is in use, the options pass through. After `--`, they are passed
+to Claude untouched, like every other argument.
+
+**Limits.**
+
+- Non-fork subagents start from their own system prompt, so they don't see
+  these instructions. Forks, which reuse the parent's prompt, do.
+- Local mode passes its own `--append-system-prompt` and does not yet merge it
+  with this file, so with both, only one reaches Claude.
 
 ## Exclusions
 
@@ -775,6 +826,7 @@ apptainer run \
     --pwd "$work_dir" \
     "$image" \
     <local mode: --settings JSON --append-system-prompt TEXT> \
+    <optional --append-system-prompt-file FILE> \
     <--add-dir=DIR for each user bind> \
     <arguments for Claude>
 ```
@@ -800,6 +852,9 @@ The wrapper exits nonzero without starting Claude when it encounters:
 
 - a malformed module option (`--bind` without a value, a custom destination or
   unknown mode, `--local-model=NAME`);
+- a user `--append-system-prompt` or `--append-system-prompt-file` while the
+  system prompt file is in use;
+- a system prompt file outside every configured bind;
 - an unset `HOME`, or an unset or unsupported `CLUSTER`;
 - a login node;
 - a missing or unreadable functions or configuration file;
@@ -819,13 +874,14 @@ The wrapper exits nonzero without starting Claude when it encounters:
   `--fallback-model` or `--settings`, or a failed service check (see
   "Local model mode").
 
-Missing optional bind and PATH entries are silently skipped. Missing exclusion
+Missing optional bind and PATH entries are silently skipped. A missing or
+unreadable system prompt file produces a warning and is skipped. Missing exclusion
 paths produce warnings and are skipped. `--bind` directories that are already
 available are skipped with a note.
 
 ## EasyBuild integration
 
-`eb/claude.eb` installs the wrapper, the functions file, all five configuration
+`eb/claude.eb` installs the wrapper, the functions file, all six configuration
 files, and the SIF. It copies the wrapper to the user-facing command name
 `claude` and adds the installation directory to `PATH`. Its load message points
 users to `claude --ycrc-help`.
@@ -858,6 +914,12 @@ cd "$HOME/ondemand"
 
 # Module usage; works anywhere, including login nodes.
 /path/to/installed/claude --ycrc-help
+
+# Expected to answer from the cluster instructions (see "System prompt").
+/path/to/installed/claude -p "What is the public test phrase?"
+
+# Expected to stop with the YCRC message about --append-system-prompt-file.
+/path/to/installed/claude --append-system-prompt "hi"
 ```
 
 Also test a symlinked Conda layout if the deployed configuration includes

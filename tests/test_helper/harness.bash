@@ -67,6 +67,7 @@ harness_setup() {
     set_conf env "sensitive_env_patterns=('*TOKEN*')"
     set_conf bind "binds=()"
     set_conf path "path_entries=()"
+    set_conf prompt "system_prompt_file="
     set_conf exclude "excluded_workdirs=()"
 
     write_stubs
